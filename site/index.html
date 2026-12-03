@@ -361,11 +361,11 @@ function downloads() {
     version: "0.4.0",
     page: `https://github.com/${REPO}/releases/tag/v0.4.0`,
     assets: [
-      ["Market-Lens-v0.3.0-macos-universal.dmg", 12245014],
-      ["Market-Lens-v0.3.0-windows-x64.exe", 4311813],
-      ["Market-Lens-v0.3.0-linux-x64.AppImage", 85928440],
-      ["Market-Lens-v0.3.0-linux-x64.deb", 7745890],
-    ].map(([name, size]) => ({ name, size, url: gh("v0.3.0", name) })),
+      ["Aperture-v0.4.0-macos-universal.dmg", 246294145],
+      ["Aperture-v0.4.0-windows-x64.exe", 63954443],
+      ["Aperture-v0.4.0-linux-x64.AppImage", 198154744],
+      ["Aperture-v0.4.0-linux-x64.deb", 167139486],
+    ].map(([name, size]) => ({ name, size, url: gh("v0.4.0", name) })),
   };
   const UNSIGNED_MAC = "The app isn't signed by Apple yet: the first time, right-click it in Applications and choose Open.";
   // Each platform tries its own build first, then the universal Mac build.
