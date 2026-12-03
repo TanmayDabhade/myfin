@@ -141,9 +141,11 @@ mod tests {
     use super::*;
     #[test]
     fn launch_agent_plist_runs_the_app_headless_every_30_minutes() {
-        let p = launchd_plist(Path::new("/Applications/Aperture.app/Contents/MacOS/aperture"), Path::new("/Users/me/Library/Application Support/com.aperture.desktop"));
+        let data = Path::new("/Users/me/Library/Application Support/com.aperture.desktop");
+        let p = launchd_plist(Path::new("/Applications/Aperture.app/Contents/MacOS/aperture"), data);
         assert!(p.contains("<string>--agent</string>") && p.contains("<integer>1800</integer>"));
-        assert!(p.contains("Application Support/com.aperture.desktop/agent.log"));
+        // The log sits in the data folder; the separator is the host's, so tests on Windows see a backslash.
+        assert!(p.contains(&data.join("agent.log").display().to_string()));
         let x = launchd_plist(Path::new("/a&b/<c>"), Path::new("/d"));
         assert!(x.contains("/a&amp;b/&lt;c&gt;"));
         let (svc, timer) = systemd_units(Path::new("/opt/aperture/aperture"), Path::new("/home/me/.local/share/com.aperture.desktop"));
