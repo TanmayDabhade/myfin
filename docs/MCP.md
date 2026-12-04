@@ -1,0 +1,71 @@
+# Aperture MCP server
+
+`aperture --mcp` runs the desktop app's binary as a Model Context Protocol server over stdio, with no window. Claude Code, Claude Desktop and other MCP clients can then research with the user's local Aperture data.
+
+## Connect
+
+Settings → Connect Claude shows the exact command for the computer it runs on. On a Mac with the app in Applications:
+
+```sh
+claude mcp add --scope user aperture -- "/Applications/Aperture.app/Contents/MacOS/aperture" --mcp
+```
+
+Claude Desktop (`claude_desktop_config.json`):
+
+```json
+{ "mcpServers": { "aperture": { "command": "/Applications/Aperture.app/Contents/MacOS/aperture", "args": ["--mcp"] } } }
+```
+
+`--data <folder>` (or `APERTURE_DATA_DIR`) points at a different data folder. By default it's the app's own: `~/Library/Application Support/com.aperture.desktop` on macOS, `%APPDATA%\com.aperture.desktop` on Windows and `~/.local/share/com.aperture.desktop` on Linux.
+
+## Design: code execution instead of one tool per fact
+
+The server has three tools:
+
+| Tool | What it does |
+|---|---|
+| `aperture_run` | Runs a JavaScript program (QuickJS) against the `ap` API and returns only what the program returns |
+| `aperture_sql` | Runs one read-only SQLite query and returns a compact tab-separated table |
+| `aperture_docs` | Returns the reference (`api`, `data`, `providers`, `examples`) or the live `schema` and `inventory` |
+
+The model loads, joins and filters data inside its program, and only the small result comes back into the conversation. A program that scans all 6,000 NVDA 13F holders (2.4 MB) and ten stocks' five-year price histories (1.3 MB) returns about 3 KB. The tool list and server instructions are small (about 3 KB in total), and the long reference is read only when it's needed. This follows the "code execution with MCP" pattern ([Anthropic](https://www.anthropic.com/engineering/code-execution-with-mcp), [Cloudflare Code Mode](https://blog.cloudflare.com/code-mode/)).
+
+`ap` exposes:
+
+- the workspace (loaded prices, paper accounts, notes, cached provider datasets)
+- 13F holders and fund portfolios, paired quarter over quarter with a status for each position (new, added, reduced, unchanged, exited, not yet filed)
+- SEC filings and full filing text
+- the listing directory
+- recorded option-volatility history
+- gs-quant results, Quant Lab records and the market map
+- downloads through the user's keys
+- news and readable web pages
+- statistics helpers
+
+The `api` doc topic is the reference.
+
+## Safety
+
+- **Read-only data access.** The SQL connection sets `query_only` and installs an authorizer that refuses `ATTACH`, `DETACH`, `load_extension` and every `PRAGMA` except schema-reading ones. Only one statement runs per query.
+- **No host access from scripts.** QuickJS runs without `std` or `os` modules, timers or `fetch`. The only way out is the `ap` bridge.
+- **Limits on every call.** Each run gets its own runtime with a 512 MB memory cap, a stack cap and a deadline (default 120 s, at most 600 s). A client's `notifications/cancelled` stops it. Results are capped (default 24,000 characters) with a note telling the model to return less.
+- **Shared budgets.** Downloads go through `src-tauri/src/fetch.rs`, the same code the desktop app uses, so the cache and the free-plan request log in `aperture.sqlite` are shared between the app and the server.
+- **No orders, no settings changes, no keys.** Nothing places orders or changes settings. Keys are read from `credentials.json` and never returned; `ap.status()` reports only which providers are configured.
+- **No synthetic data.** `workspace.assets`, the app's demo prices, are never served as market data.
+- **Untrusted web content.** News and web pages are marked as untrusted third-party text.
+- **Logging.** One line per call goes to `mcp.log` in the data folder (started over past 1 MB).
+
+## Code
+
+`src-tauri/src/mcp/`:
+
+| File | Contents |
+|---|---|
+| `mod.rs` | Protocol loop and tool dispatch |
+| `store.rs` | Data folder and read-only SQL |
+| `api.rs` | The `ap` functions |
+| `sandbox.rs` | QuickJS runtime |
+| `prelude.js` | The JavaScript side of `ap` and the helpers |
+| `docs.rs` | Instructions, tool descriptions and reference pages |
+
+Tests run with `cargo test --no-default-features --lib mcp`.

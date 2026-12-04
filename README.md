@@ -243,6 +243,10 @@ The **Universe** page and the sidebar search cover every stock and ETF in Twelve
 | Alerts | Persistent above/below price conditions; latching status; reevaluated on workspace load and stored-data changes |
 | Settings | Saved provider keys, price-source choice, sync status and last errors, starting cash, JSON backup (restore under Advanced) |
 
+## Research with Claude (MCP)
+
+Aperture includes an MCP server, so Claude Code, Claude Desktop or any other MCP client can research with your local data. Claude writes a short program, Aperture runs it on your computer in a read-only sandbox, and only the answer goes back. Settings → Connect Claude shows the command to add it, for example `claude mcp add --scope user aperture -- "/Applications/Aperture.app/Contents/MacOS/aperture" --mcp`. See [docs/MCP.md](docs/MCP.md).
+
 ## Architecture and data handling
 
 - Rust handles provider HTTP requests, request accounting, response caching, native exports, and SQLite persistence.

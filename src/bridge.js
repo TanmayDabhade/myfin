@@ -102,3 +102,5 @@ export const optionsPurge = (source) => call("options_purge", { source });
 export const agentStatus = () => call("agent_status");
 export const agentInstall = () => call("agent_install");
 export const agentRemove = () => call("agent_remove");
+// How to connect Claude (or another MCP client) to `aperture --mcp`.
+export const mcpInfo = () => call("mcp_info");
