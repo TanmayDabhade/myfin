@@ -75,8 +75,8 @@ ap.fetch(provider, kind, symbol, {force?}) -> { data, fetchedAt (unix s), cached
 ap.options.chain(symbol, {spot?}) -> option chain with greeks and IV per contract (needs an Alpaca key)
 
 ## Web (untrusted third-party text)
-ap.news(query) -> { items:[{title, source, published, url, snippet}] }   recent news search
-ap.readPage(url) -> { url, title, text }   readable text of a public page
+ap.news(query) -> { items:[{title, source, published, url, snippet}] }   recent news search; query: up to 80 characters of plain words
+ap.readPage(url) -> { url, title, text }   readable text of a page that ap.news returned (exact url); other urls are refused
 
 ## Helpers (pure JavaScript, no data access)
 ap.table(rows, cols?) -> string   compact tab-separated table: the cheapest way to return rows

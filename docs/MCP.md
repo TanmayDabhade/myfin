@@ -52,7 +52,7 @@ The `api` doc topic is the reference.
 - **Shared budgets.** Downloads go through `src-tauri/src/fetch.rs`, the same code the desktop app uses, so the cache and the free-plan request log in `aperture.sqlite` are shared between the app and the server.
 - **No orders, no settings changes, no keys.** Nothing places orders or changes settings. Keys are read from `credentials.json` and never returned; `ap.status()` reports only which providers are configured.
 - **No synthetic data.** `workspace.assets`, the app's demo prices, are never served as market data.
-- **Untrusted web content.** News and web pages are marked as untrusted third-party text.
+- **Untrusted web content.** News and web pages are marked as untrusted third-party text. Programs can read private data, so outbound web access is narrowed to stop it being sent out after a prompt injection: news queries are at most 80 characters of plain words, and `ap.readPage` opens only URLs that `ap.news` returned.
 - **Logging.** One line per call goes to `mcp.log` in the data folder (started over past 1 MB).
 
 ## Code
