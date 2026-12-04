@@ -203,10 +203,10 @@ footer a { color: var(--muted); }
   </header>
 
   <section class="hero">
-    <p class="eyebrow"><span class="dot" aria-hidden="true"></span><span>Free · open source · macOS, Windows, Linux · v<span data-version>0.3.0</span></span></p>
+    <p class="eyebrow"><span class="dot" aria-hidden="true"></span><span>Free · open source · macOS, Windows, Linux · v<span data-version>0.4.0</span></span></p>
     <h1>Load a stock once. Every view follows.</h1>
     <div class="side">
-    <p class="lede">Aperture is a desktop app for researching stocks: who owns them and who's selling, what they're worth on their own filings, every trade as it prints, and the whole S&amp;P 500 on one map. It runs on your computer with free data from your own keys.</p>
+    <p class="lede">Aperture is a desktop app for researching stocks: who owns them and who's selling, what they're worth on their own filings, every trade as it prints, their options and volatility, and the whole S&amp;P 500 on one map. Test trading ideas in Quant Lab and ask an analyst that cites its sources. It runs on your computer with free data from your own keys.</p>
     <div class="get">
       <div class="picker" role="radiogroup" aria-label="Your computer">
         <label><input type="radio" name="os-hero" value="mac-arm" checked><span>Mac · Apple Silicon</span></label>
@@ -215,7 +215,7 @@ footer a { color: var(--muted); }
         <label><input type="radio" name="os-hero" value="linux"><span>Linux</span></label>
       </div>
       <div class="actions">
-        <a class="btn primary wrap-ok" data-dl href="https://github.com/TanmayDabhade/myfin/releases/latest">Download v0.3.0 for Mac (Apple Silicon)</a>
+        <a class="btn primary wrap-ok" data-dl href="https://github.com/TanmayDabhade/myfin/releases/latest">Download v0.4.0 for Mac (Apple Silicon)</a>
         <a class="btn" href="https://github.com/TanmayDabhade/myfin">View the source</a>
       </div>
       <p class="file" data-file></p>
@@ -250,8 +250,8 @@ footer a { color: var(--muted); }
 
 <div class="band" aria-hidden="true">
   <div class="row">
-    <span><b>RSK</b>Risk analytics</span><span><b>DES</b>Description</span><span><b>GP</b>Chart</span><span><b>FA</b>Financials</span><span><b>CN</b>News</span><span><b>HDS</b>Holders</span><span><b>OWN</b>Ownership changes</span><span><b>SPLC</b>Suppliers &amp; customers</span><span><b>DCF</b>Valuation</span><span><b>TAS</b>Time &amp; sales</span><span><b>CF</b>Filings</span>
-    <span><b>RSK</b>Risk analytics</span><span><b>DES</b>Description</span><span><b>GP</b>Chart</span><span><b>FA</b>Financials</span><span><b>CN</b>News</span><span><b>HDS</b>Holders</span><span><b>OWN</b>Ownership changes</span><span><b>SPLC</b>Suppliers &amp; customers</span><span><b>DCF</b>Valuation</span><span><b>TAS</b>Time &amp; sales</span><span><b>CF</b>Filings</span>
+    <span><b>DES</b>Description</span><span><b>GP</b>Chart</span><span><b>ASK</b>Analyst</span><span><b>FA</b>Financials</span><span><b>CN</b>News</span><span><b>HDS</b>Holders</span><span><b>OWN</b>Ownership changes</span><span><b>SPLC</b>Suppliers &amp; customers</span><span><b>DCF</b>Valuation</span><span><b>RSK</b>Risk analytics</span><span><b>VOL</b>Volatility</span><span><b>OMON</b>Options</span><span><b>OSA</b>Strategy lab</span><span><b>TAS</b>Time &amp; sales</span><span><b>CF</b>Filings</span>
+    <span><b>DES</b>Description</span><span><b>GP</b>Chart</span><span><b>ASK</b>Analyst</span><span><b>FA</b>Financials</span><span><b>CN</b>News</span><span><b>HDS</b>Holders</span><span><b>OWN</b>Ownership changes</span><span><b>SPLC</b>Suppliers &amp; customers</span><span><b>DCF</b>Valuation</span><span><b>RSK</b>Risk analytics</span><span><b>VOL</b>Volatility</span><span><b>OMON</b>Options</span><span><b>OSA</b>Strategy lab</span><span><b>TAS</b>Time &amp; sales</span><span><b>CF</b>Filings</span>
   </div>
 </div>
 
@@ -263,12 +263,16 @@ footer a { color: var(--muted); }
       <div class="code"><kbd>HDS</kbd><h3>Holders</h3><p>Every fund with a disclosed position from SEC 13F filings: shares, what it bought or sold last quarter, and how much of its portfolio the stock is. Plus 5%+ owners, insiders, options and ownership history.</p></div>
       <div class="code"><kbd>OWN</kbd><h3>Ownership changes</h3><p>One dated feed of the largest fund moves, 5%+ owner filings and insider open-market buys and sales, with a link to every filing.</p></div>
       <div class="code"><kbd>DCF</kbd><h3>Valuation</h3><p>A five-year discounted cash flow pre-filled from the company's own SEC filings: cash flow, capital spending, debt, cash and shares, each labelled with its source.</p></div>
-      <div class="code"><kbd>RSK</kbd><h3>Risk analytics</h3><p>Volatility, Sharpe ratio, drawdown, beta and correlation against the S&amp;P 500, RSI and Bollinger bands, calculated on your computer by Goldman Sachs' open-source GS Quant library.</p></div>
-      <div class="code"><kbd>TAS</kbd><h3>Time &amp; sales</h3><p>Every trade print as it happens, with VWAP, volume and a buy/sell estimate. When the market's closed, the last session's trades.</p></div>
+      <div class="code"><kbd>RSK</kbd><h3>Risk analytics</h3><p>Volatility, Sharpe ratio, drawdown, beta and correlation against the S&amp;P 500, and Monte Carlo simulations of the year ahead, calculated on your computer by Goldman Sachs' open-source GS Quant library.</p></div>
+      <div class="code"><kbd>OMON</kbd><h3>Options</h3><p>The option chain with implied volatility and Greeks worked out on your computer: the smile with an SVI fit, term structure, and the earnings move the market is pricing against past moves.</p></div>
+      <div class="code"><kbd>VOL</kbd><h3>Volatility</h3><p>Realized volatility and its cone, implied volatility history, IV rank and skew history, alongside VIX and the market's volatility regime.</p></div>
+      <div class="code"><kbd>OSA</kbd><h3>Strategy lab</h3><p>Build an option position and see its payoff, Greeks and a price × volatility scenario grid, then paper-trade it: covered calls, cash-secured puts and spreads.</p></div>
+      <div class="code"><kbd>ASK</kbd><h3>Analyst</h3><p>Ask about the stock and get an answer that cites Aperture's own data. Runs on your computer with an open model, or logs in to an online account; no keys to paste.</p></div>
+      <div class="code"><kbd>TAS</kbd><h3>Time &amp; sales</h3><p>Order flow from every trade print: volume at each price, VWAP, buy/sell pressure and cumulative delta. When the market's closed, the last session's trades.</p></div>
       <div class="code"><kbd>SPLC</kbd><h3>Suppliers &amp; customers</h3><p>A relationship graph traced from annual reports, with the sentence and filing behind every link.</p></div>
       <div class="code"><kbd>DES</kbd><h3>Description</h3><p>Profile, key statistics calculated from the live price and latest statements, risk metrics, earnings against estimates, and your own research notes.</p></div>
       <div class="code"><kbd>FA</kbd><h3>Financials</h3><p>Annual and quarterly income statement, balance sheet and cash flow, plus revenue history from SEC filings.</p></div>
-      <div class="code"><kbd>GP · CN · CF</kbd><h3>Chart, news, filings</h3><p>Candles with moving averages and comparisons, the week's company news, and recent 10-K, 10-Q and 8-K filings.</p></div>
+      <div class="code"><kbd>GP · CN · CF</kbd><h3>Chart, news, filings</h3><p>Live candles from one minute to weekly with moving averages and comparisons, the week's company news, and recent 10-K, 10-Q and 8-K filings.</p></div>
     </div>
 
     <div class="wide">
@@ -283,6 +287,13 @@ footer a { color: var(--muted); }
         </ul>
       </div>
     </div>
+
+    <div class="facts">
+      <div class="fact"><b>Quant Lab</b><span>Write rule-based strategies, backtest them on daily bars with costs, rank them on walk-forward validation and test the short list once on a sealed holdout.</span></div>
+      <div class="fact"><b>Paper options</b><span>Long options, covered calls, cash-secured puts and spreads in the same simulated ledger, settled at expiry.</span></div>
+      <div class="fact"><b>Always current</b><span>Risk analytics and watchlist data refresh in the background, so they're ready before you open a stock.</span></div>
+      <div class="fact"><b>Every result labelled</b><span>Backtests say they're historical, estimates say they're estimates.</span></div>
+    </div>
   </section>
 
   <section class="block" id="data">
@@ -296,7 +307,8 @@ footer a { color: var(--muted); }
           <tr><td>Finnhub</td><td>Real-time US trades, company news, key metrics, earnings calendar</td><td class="free">free key</td></tr>
           <tr><td>Twelve Data</td><td>About five years of daily prices, 1-minute bars</td><td class="free">free key</td></tr>
           <tr><td>Alpha Vantage</td><td>Financial statements and company description</td><td class="free">free key</td></tr>
-          <tr><td>Alpaca</td><td>Past trade prints and daily bars for the market map</td><td class="free">free account</td></tr>
+          <tr><td>Alpaca</td><td>Past trade prints, daily bars for the market map, option chains</td><td class="free">free account</td></tr>
+          <tr><td>Massive</td><td>Optional: about two years of option trades for implied volatility history</td><td class="free">free key</td></tr>
           <tr><td>FRED · AISStream</td><td>Economic series and commodity prices · live vessel positions at ports and chokepoints</td><td class="free">free keys</td></tr>
         </tbody>
       </table>
@@ -311,7 +323,7 @@ footer a { color: var(--muted); }
 
   <section class="block" id="download">
     <h2>Download</h2>
-    <p class="sub">Version <span data-version>0.3.0</span>. One key is enough to start, and the built-in demo workspace needs none.</p>
+    <p class="sub">Version <span data-version>0.4.0</span>. One key is enough to start, and the built-in demo workspace needs none.</p>
     <div class="getbox">
       <fieldset class="picker">
         <legend>Your computer</legend>
@@ -321,7 +333,7 @@ footer a { color: var(--muted); }
         <label><input type="radio" name="os-dl" value="linux"><span>Linux</span></label>
       </fieldset>
       <div class="row">
-        <a class="btn primary wrap-ok" data-dl href="https://github.com/TanmayDabhade/myfin/releases/latest">Download v0.3.0 for Mac (Apple Silicon)</a>
+        <a class="btn primary wrap-ok" data-dl href="https://github.com/TanmayDabhade/myfin/releases/latest">Download v0.4.0 for Mac (Apple Silicon)</a>
         <p class="file" data-file></p>
       </div>
       <p class="how" data-how>Universal .dmg: one app that runs natively on Apple Silicon and Intel. The app isn't signed by Apple yet: the first time, right-click it in Applications and choose Open.</p>
@@ -341,19 +353,19 @@ footer a { color: var(--muted); }
 
 <script>
 // Download picker. The newest release comes from the GitHub API; if that
-// can't be reached, the page falls back to v0.3.0's files below.
+// can't be reached, the page falls back to v0.4.0's files below.
 function downloads() {
   const REPO = "TanmayDabhade/myfin";
   const gh = (tag, name) => `https://github.com/${REPO}/releases/download/${tag}/${name}`;
   let release = {
-    version: "0.3.0",
-    page: `https://github.com/${REPO}/releases/tag/v0.3.0`,
+    version: "0.4.0",
+    page: `https://github.com/${REPO}/releases/tag/v0.4.0`,
     assets: [
-      ["Market-Lens-v0.3.0-macos-universal.dmg", 12245014],
-      ["Market-Lens-v0.3.0-windows-x64.exe", 4311813],
-      ["Market-Lens-v0.3.0-linux-x64.AppImage", 85928440],
-      ["Market-Lens-v0.3.0-linux-x64.deb", 7745890],
-    ].map(([name, size]) => ({ name, size, url: gh("v0.3.0", name) })),
+      ["Aperture-v0.4.0-macos-universal.dmg", 246294145],
+      ["Aperture-v0.4.0-windows-x64.exe", 63954443],
+      ["Aperture-v0.4.0-linux-x64.AppImage", 198154744],
+      ["Aperture-v0.4.0-linux-x64.deb", 167139486],
+    ].map(([name, size]) => ({ name, size, url: gh("v0.4.0", name) })),
   };
   const UNSIGNED_MAC = "The app isn't signed by Apple yet: the first time, right-click it in Applications and choose Open.";
   // Each platform tries its own build first, then the universal Mac build.
