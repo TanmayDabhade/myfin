@@ -27,6 +27,29 @@ startup_timeout_sec = 20
 tool_timeout_sec = 600   # Codex's default is 60 s; programs that download on free plans can take longer
 ```
 
+## Remote access: claude.ai, ChatGPT, Claude mobile
+
+Web and mobile apps can only reach an HTTPS address; they can't start a program on your computer. Settings → Remote access turns on the same server over Streamable HTTP:
+
+1. Install `cloudflared` once (`brew install cloudflared` on a Mac, `winget install --id Cloudflare.cloudflared` on Windows). Aperture starts a free Cloudflare quick tunnel; no Cloudflare account is needed.
+2. Click **Turn on**. Settings shows the connector URL (`https://<random>.trycloudflare.com/mcp`) and an access code.
+3. **Claude** (web, desktop or mobile): Settings → Connectors → Add custom connector → paste the URL → Connect. **ChatGPT**: Settings → Apps & Connectors → Advanced → Developer mode, then Create → paste the URL, authentication OAuth.
+4. The sign-in page asks for the access code. Enter it and the app is connected.
+
+Quick-tunnel addresses change every time remote access starts. For a fixed address, run your own tunnel (a named Cloudflare tunnel, Tailscale Funnel, ngrok) to the local address Settings shows, and enter its URL under "Use my own tunnel".
+
+Without the window: `aperture --mcp-remote [--port N] [--public-url https://…] [--no-tunnel] [--tools core]` prints the URL and access code and runs until Ctrl-C.
+
+How it's protected:
+
+- The server listens on 127.0.0.1 only; the tunnel is the one way in, and it's off by default and stops when Aperture quits.
+- Every MCP request needs an OAuth 2.1 access token. Aperture is its own authorization server: protected-resource metadata (RFC 9728), authorization-server metadata (RFC 8414) with `iss` in responses (RFC 9207), dynamic client registration (RFC 7591), PKCE S256 only, and form-encoded token requests.
+- Clients can register only Claude's (`https://claude.ai/api/mcp/auth_callback`, `https://claude.com/…`) and ChatGPT's (`https://chatgpt.com/connector_platform_oauth_redirect`, `https://chatgpt.com/connector/oauth/…`) callbacks, or loopback for local clients. A request with any other redirect gets an error page, never a redirect.
+- Each connection is approved with the access code shown in Aperture. The code changes after every approval; five wrong codes pause approvals for 15 minutes.
+- Access tokens last an hour, refresh tokens 30 days and rotate on each use. Only SHA-256 hashes are stored, in `mcp-remote.json` (owner-only). Settings → Sign out all ends every session and changes the code.
+- The sign-in page sends a strict Content-Security-Policy and can't be framed.
+- The tools are the same read-only set with the same sandbox and limits. Whatever a tool returns goes to the AI app you connected, as with any connector.
+
 `--data <folder>` (or `APERTURE_DATA_DIR`) points at a different data folder. By default it's the app's own: `~/Library/Application Support/com.aperture.desktop` on macOS, `%APPDATA%\com.aperture.desktop` on Windows and `~/.local/share/com.aperture.desktop` on Linux.
 
 ## Design: code execution instead of one tool per fact
@@ -103,5 +126,7 @@ The `api` doc topic is the reference.
 | `docs.rs` | Instructions, tool descriptions and reference pages |
 | `recipes.js` | The quick tools' programs |
 | `clients.rs` | Setup for each MCP client (Settings and `--mcp-config`) |
+| `remote.rs` | Remote access: Streamable HTTP, sign-in pages, OAuth metadata, the Cloudflare quick tunnel, `--mcp-remote` |
+| `oauth.rs` | The authorization server: registration, access codes, PKCE, tokens |
 
 Tests run with `cargo test --no-default-features --lib mcp`.

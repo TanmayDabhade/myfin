@@ -32,6 +32,8 @@ use std::{
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 struct Backend {
+    /// Remote MCP access (claude.ai, ChatGPT connectors) while it's on.
+    remote: Mutex<Option<aperture::mcp::remote::Handle>>,
     db: Mutex<Connection>,
     /// Download queues by provider speed; SEC has its own (see fetch.rs).
     gates: fetch::Gates,
@@ -1523,6 +1525,62 @@ fn mcp_info() -> Result<Value, String> {
         "clients": aperture::mcp::clients::as_json(&exe),
     }))
 }
+/// Remote access state for Settings: the server, the tunnel, the access code and signed-in apps.
+fn remote_view(b: &Backend) -> Result<Value, String> {
+    let guard = b.remote.lock().map_err(|_| "Remote access unavailable")?;
+    let (status, auth) = match guard.as_ref() {
+        Some(h) => (serde_json::to_value(h.status()).map_err(|e| e.to_string())?, Some(h.auth.clone())),
+        None => (json!({ "running": false, "tunnel": "off" }), None),
+    };
+    let auth = auth.unwrap_or_else(|| std::sync::Arc::new(aperture::mcp::oauth::Auth::open(&b.data_dir)));
+    Ok(json!({
+        "status": status,
+        "code": auth.pairing_code(),
+        "connections": auth.connections(),
+        "publicUrl": auth.public_url(),
+        "cloudflared": aperture::mcp::remote::find_cloudflared().is_some(),
+        "installHint": aperture::mcp::remote::install_hint(),
+    }))
+}
+#[tauri::command]
+fn mcp_remote_status(b: tauri::State<Backend>) -> Result<Value, String> {
+    remote_view(&b)
+}
+#[tauri::command]
+fn mcp_remote_start(b: tauri::State<Backend>, public_url: Option<String>) -> Result<Value, String> {
+    {
+        let mut g = b.remote.lock().map_err(|_| "Remote access unavailable")?;
+        g.take();
+        let h = aperture::mcp::remote::start(b.data_dir.clone(), aperture::mcp::remote::Options { port: None, public_url, tunnel: true, core_only: false })?;
+        *g = Some(h);
+    }
+    remote_view(&b)
+}
+#[tauri::command]
+fn mcp_remote_stop(b: tauri::State<Backend>) -> Result<Value, String> {
+    b.remote.lock().map_err(|_| "Remote access unavailable")?.take();
+    remote_view(&b)
+}
+#[tauri::command]
+fn mcp_remote_signout(b: tauri::State<Backend>) -> Result<Value, String> {
+    match b.remote.lock().map_err(|_| "Remote access unavailable")?.as_ref() {
+        Some(h) => h.auth.revoke_all(),
+        None => aperture::mcp::oauth::Auth::open(&b.data_dir).revoke_all(),
+    }
+    remote_view(&b)
+}
+#[tauri::command]
+fn mcp_remote_new_code(b: tauri::State<Backend>) -> Result<Value, String> {
+    match b.remote.lock().map_err(|_| "Remote access unavailable")?.as_ref() {
+        Some(h) => {
+            h.auth.new_pairing_code();
+        }
+        None => {
+            aperture::mcp::oauth::Auth::open(&b.data_dir).new_pairing_code();
+        }
+    }
+    remote_view(&b)
+}
 #[tauri::command]
 fn agent_status(b: tauri::State<Backend>) -> Result<Value, String> {
     let db = options::open(&b.data_dir.join("options.sqlite")).map_err(|e| e.to_string())?;
@@ -1543,6 +1601,9 @@ fn main() {
     // Headless background run (installed by Settings → Option data): no window.
     let args: Vec<String> = std::env::args().collect();
     // MCP server for Claude and other AI clients: stdio, no window.
+    if args.iter().any(|a| a == "--mcp-remote") {
+        std::process::exit(aperture::mcp::remote::cli(&args));
+    }
     if args.iter().any(|a| a == "--mcp-config") {
         std::process::exit(aperture::mcp::clients::cli(&args));
     }
@@ -1566,8 +1627,8 @@ fn main() {
                     _ => {}
                 }
             }
-            std::fs::create_dir_all(&path)?;let db=Connection::open(path.join(legacy::DB))?;db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY,body TEXT NOT NULL);CREATE TABLE IF NOT EXISTS cache(id TEXT PRIMARY KEY,body TEXT NOT NULL,stamp INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS requests(provider TEXT NOT NULL,stamp INTEGER NOT NULL);DELETE FROM cache WHERE id LIKE 'portwatch:%';")?;db.execute_batch(lab::SCHEMA)?;app.manage(Backend{db:Mutex::new(db),gates:Default::default(),env_keys:Credentials::from_env(),saved_keys:Mutex::new(Credentials::load(&path.join("credentials.json"))),key_path:path.join("credentials.json"),ais:Default::default(),quotes:Default::default(),http:reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?,bulk:reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(20)).read_timeout(std::time::Duration::from_secs(60)).timeout(std::time::Duration::from_secs(1800)).redirect(reqwest::redirect::Policy::none()).build()?,refdb:std::sync::Arc::new(Mutex::new(open_reference(&path.join("reference.sqlite"))?)),ref_path:path.join("reference.sqlite"),jobs:Default::default(),quant:Default::default(),quant_gate:Default::default(),bundled_python:app.path().resource_dir().ok().and_then(|d| quant::bundled(&d)),analyst:Default::default(),data_dir:path.clone(),chains:Default::default(),backfill_stop:Default::default(),ws:Default::default(),windows:Default::default()});app.state::<Backend>().windows.lock().map_err(|_| "Windows unavailable")?.opened(windows::MAIN);options::open(&path.join("options.sqlite")).map_err(|e|e.to_string())?;tauri::async_runtime::spawn(recorder_loop(path.clone()));let host=app.state::<Backend>().analyst.clone();tauri::async_runtime::spawn(analyst_host::idle_watch(host));Ok(())}).invoke_handler(tauri::generate_handler![lab_put,lab_get,lab_list,quant_status,quant_choose,quant_forget,quant_analyze,quant_analyze_batch,quant_cached,load_state,workspace_patch,workspace_read,window_hello,window_open,key_status,set_keys,clear_key,fetch_data,fetch_sec,paper_trade,export_file,ais_start,ais_stop,ais_snapshot,quotes_start,quotes_stop,quotes_snapshot,quotes_tape,market_status,market_refresh,market_snapshot,holdings_status,holdings_update,holders,holder_portfolio,holders_find,universe_status,universe_refresh,universe_search,universe_browse,universe_facets,universe_get,analyst_status,analyst_install,analyst_remove,analyst_chat,analyst_cancel,analyst_news,analyst_read,analyst_configure,analyst_pick_model,analyst_set_key,analyst_sign_out,analyst_sign_in,analyst_models,options_chain,options_history,backfill_status,backfill_start,backfill_pause,options_purge,agent_status,agent_install,agent_remove,mcp_info]).on_window_event(|window,event|{if let tauri::WindowEvent::Destroyed=event{window_closed(window.app_handle(),window.label());}}).build(tauri::generate_context!()).expect("Could not launch Market Lens").run(|app,event|{
+            std::fs::create_dir_all(&path)?;let db=Connection::open(path.join(legacy::DB))?;db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY,body TEXT NOT NULL);CREATE TABLE IF NOT EXISTS cache(id TEXT PRIMARY KEY,body TEXT NOT NULL,stamp INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS requests(provider TEXT NOT NULL,stamp INTEGER NOT NULL);DELETE FROM cache WHERE id LIKE 'portwatch:%';")?;db.execute_batch(lab::SCHEMA)?;app.manage(Backend{db:Mutex::new(db),gates:Default::default(),env_keys:Credentials::from_env(),saved_keys:Mutex::new(Credentials::load(&path.join("credentials.json"))),key_path:path.join("credentials.json"),ais:Default::default(),quotes:Default::default(),http:reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?,bulk:reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(20)).read_timeout(std::time::Duration::from_secs(60)).timeout(std::time::Duration::from_secs(1800)).redirect(reqwest::redirect::Policy::none()).build()?,refdb:std::sync::Arc::new(Mutex::new(open_reference(&path.join("reference.sqlite"))?)),ref_path:path.join("reference.sqlite"),jobs:Default::default(),quant:Default::default(),quant_gate:Default::default(),bundled_python:app.path().resource_dir().ok().and_then(|d| quant::bundled(&d)),analyst:Default::default(),data_dir:path.clone(),chains:Default::default(),backfill_stop:Default::default(),remote:Default::default(),ws:Default::default(),windows:Default::default()});app.state::<Backend>().windows.lock().map_err(|_| "Windows unavailable")?.opened(windows::MAIN);options::open(&path.join("options.sqlite")).map_err(|e|e.to_string())?;tauri::async_runtime::spawn(recorder_loop(path.clone()));let host=app.state::<Backend>().analyst.clone();tauri::async_runtime::spawn(analyst_host::idle_watch(host));Ok(())}).invoke_handler(tauri::generate_handler![lab_put,lab_get,lab_list,quant_status,quant_choose,quant_forget,quant_analyze,quant_analyze_batch,quant_cached,load_state,workspace_patch,workspace_read,window_hello,window_open,key_status,set_keys,clear_key,fetch_data,fetch_sec,paper_trade,export_file,ais_start,ais_stop,ais_snapshot,quotes_start,quotes_stop,quotes_snapshot,quotes_tape,market_status,market_refresh,market_snapshot,holdings_status,holdings_update,holders,holder_portfolio,holders_find,universe_status,universe_refresh,universe_search,universe_browse,universe_facets,universe_get,analyst_status,analyst_install,analyst_remove,analyst_chat,analyst_cancel,analyst_news,analyst_read,analyst_configure,analyst_pick_model,analyst_set_key,analyst_sign_out,analyst_sign_in,analyst_models,options_chain,options_history,backfill_status,backfill_start,backfill_pause,options_purge,agent_status,agent_install,agent_remove,mcp_info,mcp_remote_status,mcp_remote_start,mcp_remote_stop,mcp_remote_signout,mcp_remote_new_code]).on_window_event(|window,event|{if let tauri::WindowEvent::Destroyed=event{window_closed(window.app_handle(),window.label());}}).build(tauri::generate_context!()).expect("Could not launch Market Lens").run(|app,event|{
         // Never leave the AI engine running (and holding memory) after quitting.
-        if let tauri::RunEvent::Exit=event{let host=app.state::<Backend>().analyst.clone();tauri::async_runtime::block_on(analyst_host::stop(&host));}
+        if let tauri::RunEvent::Exit=event{if let Ok(mut r)=app.state::<Backend>().remote.lock(){r.take();}let host=app.state::<Backend>().analyst.clone();tauri::async_runtime::block_on(analyst_host::stop(&host));}
     });
 }

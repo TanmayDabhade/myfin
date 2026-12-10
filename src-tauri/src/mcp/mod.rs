@@ -19,6 +19,8 @@
 pub mod api;
 pub mod clients;
 pub mod docs;
+pub mod oauth;
+pub mod remote;
 pub mod sandbox;
 pub mod store;
 
@@ -69,7 +71,7 @@ pub fn main(args: &[String]) -> i32 {
         }
     }
     let core_only = args.iter().position(|a| a == "--tools").and_then(|i| args.get(i + 1)).map(String::as_str) == Some("core") || std::env::var("APERTURE_MCP_TOOLS").map(|v| v == "core").unwrap_or(false);
-    let server = Arc::new(Server { ctx, running: Mutex::new(HashMap::new()), log, core_only });
+    let server = Server::new(ctx, log, core_only);
     server.note(&format!("start {} data={}", env!("CARGO_PKG_VERSION"), dir.display()));
     rt.block_on(serve(server.clone()));
     server.note("stop");
@@ -353,7 +355,11 @@ pub fn tsv(rows: &store::Rows, cell_max: usize) -> String {
 }
 
 impl Server {
-    fn note(&self, line: &str) {
+    pub fn new(ctx: Arc<api::Ctx>, log: Option<PathBuf>, core_only: bool) -> Arc<Self> {
+        Arc::new(Server { ctx, running: Mutex::new(HashMap::new()), log, core_only })
+    }
+
+    pub fn note(&self, line: &str) {
         if let Some(p) = &self.log {
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
                 let _ = writeln!(f, "{} {}", crate::providers::rfc3339(crate::fetch::now()), line);
