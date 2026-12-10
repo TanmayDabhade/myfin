@@ -197,6 +197,7 @@ footer a { color: var(--muted); }
     <nav aria-label="Sections">
       <a href="#features">Features</a>
       <a href="#data">Data</a>
+      <a href="#mcp">Claude</a>
       <a href="#download">Download</a>
       <a href="https://github.com/TanmayDabhade/myfin">GitHub</a>
     </nav>
@@ -319,6 +320,19 @@ footer a { color: var(--muted); }
       <div class="fact"><b>Paper trading</b><span>Simulated buys and sells with a full ledger, portfolio analytics and price alerts.</span></div>
       <div class="fact"><b>Small and fast</b><span>Tauri 2 and Rust, no Electron. A plain JavaScript interface.</span></div>
     </div>
+  </section>
+
+  <section class="block" id="mcp">
+    <h2>Research with Claude</h2>
+    <p class="sub">Aperture includes an MCP server, so Claude Code, Claude Desktop, Codex, Cursor, VS Code, Gemini CLI or any other MCP client can work with your Aperture data: the prices you've loaded, 13F holdings for every US fund, SEC filings, option-volatility history, GS Quant results and Quant Lab runs.</p>
+    <div class="facts">
+      <div class="fact"><b>Code, not tool spam</b><span>Claude writes one short program, Aperture runs it on your computer, and only the answer goes back. Scanning all 6,000 NVDA holders (2.4 MB of filings) costs under a thousand tokens.</span></div>
+      <div class="fact"><b>Read-only</b><span>It can't trade, change your workspace or see your keys. Its sandbox has no file or network access of its own.</span></div>
+      <div class="fact"><b>Same free limits</b><span>Downloads Claude asks for go through your keys, the app's cache and each free plan's daily limit.</span></div>
+      <div class="fact"><b>Sourced answers</b><span>Every result carries where it came from and how old it is, so Claude can tell you.</span></div>
+    </div>
+    <div class="cmd" style="margin-top:20px" data-mac-only><code id="mcp-cmd">claude mcp add --scope user aperture -- "/Applications/Aperture.app/Contents/MacOS/aperture" --mcp</code><button data-copy="mcp-cmd" type="button">Copy</button></div>
+    <p class="note" style="margin-top:8px">In the app, Settings → Connect AI shows the exact setup for Claude, Codex, Cursor, VS Code, Gemini CLI, Windsurf and Zed on your computer.</p>
   </section>
 
   <section class="block" id="download">

@@ -17,6 +17,8 @@ mod options;
 mod massive;
 mod recorder;
 mod scheduler;
+mod fetch;
+mod web;
 mod windows;
 mod workspace;
 use providers::Credentials;
@@ -31,10 +33,8 @@ use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 struct Backend {
     db: Mutex<Connection>,
-    gate: tokio::sync::Mutex<()>,
-    fast_gate: tokio::sync::Mutex<()>,
-    /// SEC has its own rate limit, so its requests don't wait behind other providers.
-    sec_gate: tokio::sync::Mutex<()>,
+    /// Download queues by provider speed; SEC has its own (see fetch.rs).
+    gates: fetch::Gates,
     env_keys: Credentials,
     saved_keys: Mutex<Credentials>,
     key_path: std::path::PathBuf,
@@ -455,6 +455,17 @@ fn clear_key(b: tauri::State<Backend>, provider: String) -> Result<Value, String
     *saved = next;
     Ok(providers::status(&b.env_keys, &saved))
 }
+/// Saved keys with environment overrides, resolved for one request.
+fn resolved_keys(b: &Backend) -> Result<Credentials, String> {
+    let saved = b.saved_keys.lock().map_err(|_| "Key store unavailable")?;
+    let mut keys = Credentials::default();
+    for p in providers::PROVIDERS {
+        let _ = keys.set(p, providers::resolve(&b.env_keys, &saved, p).0.to_string());
+    }
+    Ok(keys)
+}
+/// A provider dataset through the shared cache and free-plan budgets
+/// (fetch.rs, also used by the MCP server).
 #[tauri::command]
 async fn fetch_data(
     b: tauri::State<'_, Backend>,
@@ -463,97 +474,11 @@ async fn fetch_data(
     symbol: String,
     force: Option<bool>,
 ) -> Result<Value, String> {
-    providers::validate(&provider, &kind, &symbol)?;
-    // Slow free plans (Alpha Vantage waits 13 s between calls) must not hold
-    // up the fast ones, so Finnhub and Alpaca queue separately.
-    let gate = if provider == "finnhub" || provider == "alpaca" { &b.fast_gate } else { &b.gate };
-    let _guard = gate.lock().await;
-    let rules = providers::budget(&provider);
-    let cache_key = format!("{provider}:{kind}:{symbol}");
-    let cached: Option<(String, i64)> = {
-        let db = b.db.lock().map_err(|_| "Database unavailable")?;
-        db.query_row("SELECT body,stamp FROM cache WHERE id=?1", [&cache_key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()
-            .map_err(|e| e.to_string())?
-    };
-    if let Some((body, stamp)) = &cached {
-        if fresh(*stamp, providers::ttl(&provider, &kind), force.unwrap_or(false)) {
-            return Ok(json!({"data":serde_json::from_str::<Value>(body).map_err(|e|e.to_string())?,"fetchedAt":stamp,"cached":true,"provider":provider}));
-        }
-    }
-    let key = {
-        let saved = b.saved_keys.lock().map_err(|_| "Key store unavailable")?;
-        let k = providers::resolve(&b.env_keys, &saved, &provider).0.to_string();
-        if provider == "alpaca" {
-            let secret = providers::resolve(&b.env_keys, &saved, "alpacasecret").0;
-            if k.is_empty() || secret.is_empty() { String::new() } else { format!("{k}:{secret}") }
-        } else {
-            k
-        }
-    };
-    if key.is_empty() {
-        let what = if provider == "alpaca" { "Alpaca key ID and secret" } else { providers::display_name(&provider) };
-        return Err(format!("No {what} yet. Add it in Settings → Data sources."));
-    }
-    let (count, last): (i64, i64) = {
-        let db = b.db.lock().map_err(|_| "Database unavailable")?;
-        let count = db
-            .query_row("SELECT COUNT(*) FROM requests WHERE provider=?1 AND stamp>?2", params![provider, now() - 86400], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        let last = db
-            .query_row("SELECT COALESCE(MAX(stamp),0) FROM requests WHERE provider=?1", [&provider], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        (count, last)
-    };
-    if count >= rules.daily {
-        let msg = format!("Daily free-plan limit reached ({} requests). Showing saved data; new downloads resume within 24 hours.", rules.daily);
-        return match cached {
-            Some((body, stamp)) => Ok(json!({"data":serde_json::from_str::<Value>(&body).map_err(|e|e.to_string())?,"fetchedAt":stamp,"cached":true,"stale":true,"warning":msg,"provider":provider})),
-            None => Err(msg),
-        };
-    }
-    // Space requests to respect per-minute limits instead of failing them.
-    let wait = rules.gap - (now() - last);
-    if wait > 0 {
-        tokio::time::sleep(std::time::Duration::from_secs(wait as u64)).await;
-    }
-    let ts = now();
-    b.db.lock()
-        .map_err(|_| "Database unavailable")?
-        .execute("INSERT INTO requests(provider,stamp) VALUES(?1,?2)", params![provider, ts])
-        .map_err(|e| e.to_string())?;
-    let req = providers::request(&provider, &kind, &symbol, &key, ts);
-    let result: Result<Value, String> = async {
-        let mut call = b.http.get(&req.url).query(&req.query);
-        for (name, value) in &req.headers {
-            call = call.header(name.as_str(), value.as_str());
-        }
-        let resp = call.send().await.map_err(|_| "Could not reach the provider. Check your internet connection.".to_string())?;
-        let http = resp.status().as_u16();
-        let body = resp.text().await.map_err(|_| "Could not read provider response".to_string())?;
-        providers::interpret(&provider, &kind, http, &body, &key)
-    }
-    .await;
-    match result {
-        Ok(data) => {
-            b.db.lock().map_err(|_|"Database unavailable")?.execute("INSERT INTO cache(id,body,stamp) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body,stamp=excluded.stamp",params![cache_key,data.to_string(),ts]).map_err(|e|e.to_string())?;
-            Ok(json!({"data":data,"fetchedAt":ts,"cached":false,"provider":provider}))
-        }
-        Err(error) => match cached {
-            Some((body, stamp)) => Ok(json!({"data":serde_json::from_str::<Value>(&body).map_err(|e|e.to_string())?,"fetchedAt":stamp,"cached":true,"stale":true,"warning":error,"provider":provider})),
-            None => Err(error),
-        },
-    }
+    let keys = resolved_keys(&b)?;
+    fetch::provider(&b.db, &b.http, &b.gates, &keys, &provider, &kind, &symbol, force.unwrap_or(false)).await
 }
 /// SEC EDGAR data. Keyless; documents and the company directory need the
 /// user's contact email, which is sent only to sec.gov.
-/// Whether a cached response can be served. `force` (new data is known to
-/// exist) skips the normal lifetime but still reuses anything under 10
-/// minutes old, so a burst of refreshes never hammers a provider.
-fn fresh(stamp: i64, ttl: i64, force: bool) -> bool {
-    let age = now() - stamp;
-    age < if force { ttl.min(600) } else { ttl }
-}
 #[tauri::command]
 async fn fetch_sec(
     b: tauri::State<'_, Backend>,
@@ -563,53 +488,8 @@ async fn fetch_sec(
     doc: String,
     force: Option<bool>,
 ) -> Result<Value, String> {
-    let (url, needs_contact, ttl) = sec::resource(&kind, &cik, &accession, &doc)?;
-    let cache_key = format!("sec:{url}");
-    let cached: Option<(String, i64)> = {
-        let db = b.db.lock().map_err(|_| "Database unavailable")?;
-        db.query_row("SELECT body,stamp FROM cache WHERE id=?1", [&cache_key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()
-            .map_err(|e| e.to_string())?
-    };
-    if let Some((body, stamp)) = &cached {
-        if fresh(*stamp, ttl, force.unwrap_or(false)) {
-            return Ok(json!({"data":serde_json::from_str::<Value>(body).map_err(|e|e.to_string())?,"fetchedAt":stamp,"cached":true,"provider":"sec"}));
-        }
-    }
-    let contact = {
-        let saved = b.saved_keys.lock().map_err(|_| "Key store unavailable")?;
-        providers::resolve(&b.env_keys, &saved, "sec").0.to_string()
-    };
-    if needs_contact && contact.is_empty() {
-        return Err("SEC asks automated tools for a contact email before serving filing documents. Add yours in Settings → Data sources.".into());
-    }
-    let _guard = b.sec_gate.lock().await;
-    // SEC allows 10 requests per second; stay well under it.
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    let result: Result<Value, String> = async {
-        let resp = b
-            .http
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, sec::user_agent(&contact))
-            .send()
-            .await
-            .map_err(|_| "Could not reach SEC EDGAR. Check your internet connection.".to_string())?;
-        let http = resp.status().as_u16();
-        let body = resp.text().await.map_err(|_| "Could not read SEC response".to_string())?;
-        sec::interpret(&kind, http, &body)
-    }
-    .await;
-    let ts = now();
-    match result {
-        Ok(data) => {
-            b.db.lock().map_err(|_|"Database unavailable")?.execute("INSERT INTO cache(id,body,stamp) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body,stamp=excluded.stamp",params![cache_key,data.to_string(),ts]).map_err(|e|e.to_string())?;
-            Ok(json!({"data":data,"fetchedAt":ts,"cached":false,"provider":"sec"}))
-        }
-        Err(error) => match cached {
-            Some((body, stamp)) => Ok(json!({"data":serde_json::from_str::<Value>(&body).map_err(|e|e.to_string())?,"fetchedAt":stamp,"cached":true,"stale":true,"warning":error,"provider":"sec"})),
-            None => Err(error),
-        },
-    }
+    let contact = sec_contact(&b)?;
+    fetch::sec(&b.db, &b.http, &b.gates, &contact, &kind, &cik, &accession, &doc, force.unwrap_or(false)).await
 }
 
 // ---- Reference data: 13F holdings and the listing directory ---------------
@@ -1622,6 +1502,27 @@ fn options_purge(b: tauri::State<Backend>, source: String) -> Result<usize, Stri
     let db = options::open(&b.data_dir.join("options.sqlite")).map_err(|e| e.to_string())?;
     options::purge(&db, &source)
 }
+/// How to connect an MCP client (Claude, Codex, Cursor, VS Code, Gemini CLI...) to this app.
+#[tauri::command]
+fn mcp_info() -> Result<Value, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe.display().to_string();
+    let desktop = json!({ "mcpServers": { "aperture": { "command": exe, "args": ["--mcp"] } } });
+    let config_path = if cfg!(target_os = "macos") {
+        "~/Library/Application Support/Claude/claude_desktop_config.json"
+    } else if cfg!(windows) {
+        "%APPDATA%\\Claude\\claude_desktop_config.json"
+    } else {
+        "your client's MCP settings"
+    };
+    Ok(json!({
+        "command": exe,
+        "claudeCode": format!("claude mcp add --scope user aperture -- \"{exe}\" --mcp"),
+        "desktop": serde_json::to_string_pretty(&desktop).map_err(|e| e.to_string())?,
+        "desktopConfigPath": config_path,
+        "clients": aperture::mcp::clients::as_json(&exe),
+    }))
+}
 #[tauri::command]
 fn agent_status(b: tauri::State<Backend>) -> Result<Value, String> {
     let db = options::open(&b.data_dir.join("options.sqlite")).map_err(|e| e.to_string())?;
@@ -1641,6 +1542,13 @@ fn agent_remove(b: tauri::State<Backend>) -> Result<Value, String> {
 fn main() {
     // Headless background run (installed by Settings → Option data): no window.
     let args: Vec<String> = std::env::args().collect();
+    // MCP server for Claude and other AI clients: stdio, no window.
+    if args.iter().any(|a| a == "--mcp-config") {
+        std::process::exit(aperture::mcp::clients::cli(&args));
+    }
+    if args.iter().any(|a| a == "--mcp") {
+        std::process::exit(aperture::mcp::main(&args));
+    }
     if args.iter().any(|a| a == "--agent") {
         let dir = args.iter().position(|a| a == "--data").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
         std::process::exit(match dir {
@@ -1658,7 +1566,7 @@ fn main() {
                     _ => {}
                 }
             }
-            std::fs::create_dir_all(&path)?;let db=Connection::open(path.join(legacy::DB))?;db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY,body TEXT NOT NULL);CREATE TABLE IF NOT EXISTS cache(id TEXT PRIMARY KEY,body TEXT NOT NULL,stamp INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS requests(provider TEXT NOT NULL,stamp INTEGER NOT NULL);DELETE FROM cache WHERE id LIKE 'portwatch:%';")?;db.execute_batch(lab::SCHEMA)?;app.manage(Backend{db:Mutex::new(db),gate:tokio::sync::Mutex::new(()),fast_gate:tokio::sync::Mutex::new(()),sec_gate:tokio::sync::Mutex::new(()),env_keys:Credentials::from_env(),saved_keys:Mutex::new(Credentials::load(&path.join("credentials.json"))),key_path:path.join("credentials.json"),ais:Default::default(),quotes:Default::default(),http:reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?,bulk:reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(20)).read_timeout(std::time::Duration::from_secs(60)).timeout(std::time::Duration::from_secs(1800)).redirect(reqwest::redirect::Policy::none()).build()?,refdb:std::sync::Arc::new(Mutex::new(open_reference(&path.join("reference.sqlite"))?)),ref_path:path.join("reference.sqlite"),jobs:Default::default(),quant:Default::default(),quant_gate:Default::default(),bundled_python:app.path().resource_dir().ok().and_then(|d| quant::bundled(&d)),analyst:Default::default(),data_dir:path.clone(),chains:Default::default(),backfill_stop:Default::default(),ws:Default::default(),windows:Default::default()});app.state::<Backend>().windows.lock().map_err(|_| "Windows unavailable")?.opened(windows::MAIN);options::open(&path.join("options.sqlite")).map_err(|e|e.to_string())?;tauri::async_runtime::spawn(recorder_loop(path.clone()));let host=app.state::<Backend>().analyst.clone();tauri::async_runtime::spawn(analyst_host::idle_watch(host));Ok(())}).invoke_handler(tauri::generate_handler![lab_put,lab_get,lab_list,quant_status,quant_choose,quant_forget,quant_analyze,quant_analyze_batch,quant_cached,load_state,workspace_patch,workspace_read,window_hello,window_open,key_status,set_keys,clear_key,fetch_data,fetch_sec,paper_trade,export_file,ais_start,ais_stop,ais_snapshot,quotes_start,quotes_stop,quotes_snapshot,quotes_tape,market_status,market_refresh,market_snapshot,holdings_status,holdings_update,holders,holder_portfolio,holders_find,universe_status,universe_refresh,universe_search,universe_browse,universe_facets,universe_get,analyst_status,analyst_install,analyst_remove,analyst_chat,analyst_cancel,analyst_news,analyst_read,analyst_configure,analyst_pick_model,analyst_set_key,analyst_sign_out,analyst_sign_in,analyst_models,options_chain,options_history,backfill_status,backfill_start,backfill_pause,options_purge,agent_status,agent_install,agent_remove]).on_window_event(|window,event|{if let tauri::WindowEvent::Destroyed=event{window_closed(window.app_handle(),window.label());}}).build(tauri::generate_context!()).expect("Could not launch Market Lens").run(|app,event|{
+            std::fs::create_dir_all(&path)?;let db=Connection::open(path.join(legacy::DB))?;db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY,body TEXT NOT NULL);CREATE TABLE IF NOT EXISTS cache(id TEXT PRIMARY KEY,body TEXT NOT NULL,stamp INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS requests(provider TEXT NOT NULL,stamp INTEGER NOT NULL);DELETE FROM cache WHERE id LIKE 'portwatch:%';")?;db.execute_batch(lab::SCHEMA)?;app.manage(Backend{db:Mutex::new(db),gates:Default::default(),env_keys:Credentials::from_env(),saved_keys:Mutex::new(Credentials::load(&path.join("credentials.json"))),key_path:path.join("credentials.json"),ais:Default::default(),quotes:Default::default(),http:reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?,bulk:reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(20)).read_timeout(std::time::Duration::from_secs(60)).timeout(std::time::Duration::from_secs(1800)).redirect(reqwest::redirect::Policy::none()).build()?,refdb:std::sync::Arc::new(Mutex::new(open_reference(&path.join("reference.sqlite"))?)),ref_path:path.join("reference.sqlite"),jobs:Default::default(),quant:Default::default(),quant_gate:Default::default(),bundled_python:app.path().resource_dir().ok().and_then(|d| quant::bundled(&d)),analyst:Default::default(),data_dir:path.clone(),chains:Default::default(),backfill_stop:Default::default(),ws:Default::default(),windows:Default::default()});app.state::<Backend>().windows.lock().map_err(|_| "Windows unavailable")?.opened(windows::MAIN);options::open(&path.join("options.sqlite")).map_err(|e|e.to_string())?;tauri::async_runtime::spawn(recorder_loop(path.clone()));let host=app.state::<Backend>().analyst.clone();tauri::async_runtime::spawn(analyst_host::idle_watch(host));Ok(())}).invoke_handler(tauri::generate_handler![lab_put,lab_get,lab_list,quant_status,quant_choose,quant_forget,quant_analyze,quant_analyze_batch,quant_cached,load_state,workspace_patch,workspace_read,window_hello,window_open,key_status,set_keys,clear_key,fetch_data,fetch_sec,paper_trade,export_file,ais_start,ais_stop,ais_snapshot,quotes_start,quotes_stop,quotes_snapshot,quotes_tape,market_status,market_refresh,market_snapshot,holdings_status,holdings_update,holders,holder_portfolio,holders_find,universe_status,universe_refresh,universe_search,universe_browse,universe_facets,universe_get,analyst_status,analyst_install,analyst_remove,analyst_chat,analyst_cancel,analyst_news,analyst_read,analyst_configure,analyst_pick_model,analyst_set_key,analyst_sign_out,analyst_sign_in,analyst_models,options_chain,options_history,backfill_status,backfill_start,backfill_pause,options_purge,agent_status,agent_install,agent_remove,mcp_info]).on_window_event(|window,event|{if let tauri::WindowEvent::Destroyed=event{window_closed(window.app_handle(),window.label());}}).build(tauri::generate_context!()).expect("Could not launch Market Lens").run(|app,event|{
         // Never leave the AI engine running (and holding memory) after quitting.
         if let tauri::RunEvent::Exit=event{let host=app.state::<Backend>().analyst.clone();tauri::async_runtime::block_on(analyst_host::stop(&host));}
     });

@@ -63,7 +63,7 @@ import { multiLine, signedBars, coneChart, SERIES_COLORS } from "./volcharts.js"
 import { bsm, sviFit } from "./options/math.js";
 import { syntheticChain, strikeRows, nearMoney, smile, termPoints, strikeStep, DAY_MS, gammaExposure, GEX_CONVENTIONS, impliedMove, earningsMoves } from "./options/chain.js";
 import { TEMPLATES, buildTemplate, curves, extremes, positionGreeks, scenarioGrid, netPremium, lastExpiry, bookScenario, hedgeSim } from "./options/strategy.js";
-import { optionsChain, optionsHistory, backfillStatus, backfillStart, backfillPause, optionsPurge, agentStatus, agentInstall, agentRemove } from "./bridge.js";
+import { optionsChain, optionsHistory, backfillStatus, backfillStart, backfillPause, optionsPurge, agentStatus, agentInstall, agentRemove, mcpInfo } from "./bridge.js";
 import { labInit, labPage, labAction, labPaint, labOpen } from "./quantlab/ui.js";
 import {
   load,
@@ -3203,7 +3203,7 @@ function setup() {
 function settings() {
   if (!native)
     return `<section class="panel"><div class="panel-head"><h2>Data sources</h2></div>${empty("Live data connects in the desktop app (npm run tauri dev or the installed app). This browser preview only has demo data.")}</section>${workspacePanel()}`;
-  return `<section class="panel"><div class="panel-head"><h2>Data sources</h2>${button("Save keys", "keys-save", "primary")}${button("Sync now", "sync")}</div>${["twelve", "finnhub", "alpha", "alpaca", "massive", "fred", "ais", "sec"].map((p) => keyRow(p, false)).join("")}${priceSelect()}<small>Keys are saved in credentials.json in your app-data folder (owner-only permissions), never in backups or the workspace. Environment variables ALPHA_VANTAGE_API_KEY, TWELVE_DATA_API_KEY, FINNHUB_API_KEY, ALPACA_API_KEY_ID, ALPACA_API_SECRET_KEY, MASSIVE_API_KEY, FRED_API_KEY, AISSTREAM_API_KEY and SEC_CONTACT_EMAIL override saved values. Requests stay inside each free plan: saved data is reused for 1 hour (Twelve Data), 6 hours (Alpha Vantage) or 12 hours (FRED).</small></section>${optionDataPanel()}${referencePanel()}${quantPanel()}${analystPanel()}${workspacePanel()}<section class="panel"><div class="panel-head"><h2>Source policy & coverage</h2></div><p>Data comes only from your own provider accounts and public sources. No scraping, paywall bypass, shared credentials or quota evasion. Free access is not a redistribution license.</p><p>Coverage: USD stock/ETF daily prices, company fundamentals, news, earnings calendar, FRED macro series, FRED commodity prices, VIX and VIX3M (Cboe, via FRED) and live AIS vessel positions (AISStream). Option chains come from Alpaca's free indicative feed and option history from Massive's free tier, both for your own research. Not included: tick data, exchange (OPRA) option quotes, corporate-action processing, live brokerage execution or tax accounting.</p>${link("https://twelvedata.com/terms", "Twelve Data terms")} · ${link("https://www.alphavantage.co/terms_of_service/", "Alpha Vantage terms")} · ${link("https://fred.stlouisfed.org/docs/api/terms_of_use.html", "FRED terms")}</section>`;
+  return `<section class="panel"><div class="panel-head"><h2>Data sources</h2>${button("Save keys", "keys-save", "primary")}${button("Sync now", "sync")}</div>${["twelve", "finnhub", "alpha", "alpaca", "massive", "fred", "ais", "sec"].map((p) => keyRow(p, false)).join("")}${priceSelect()}<small>Keys are saved in credentials.json in your app-data folder (owner-only permissions), never in backups or the workspace. Environment variables ALPHA_VANTAGE_API_KEY, TWELVE_DATA_API_KEY, FINNHUB_API_KEY, ALPACA_API_KEY_ID, ALPACA_API_SECRET_KEY, MASSIVE_API_KEY, FRED_API_KEY, AISSTREAM_API_KEY and SEC_CONTACT_EMAIL override saved values. Requests stay inside each free plan: saved data is reused for 1 hour (Twelve Data), 6 hours (Alpha Vantage) or 12 hours (FRED).</small></section>${optionDataPanel()}${referencePanel()}${quantPanel()}${analystPanel()}${mcpPanel()}${workspacePanel()}<section class="panel"><div class="panel-head"><h2>Source policy & coverage</h2></div><p>Data comes only from your own provider accounts and public sources. No scraping, paywall bypass, shared credentials or quota evasion. Free access is not a redistribution license.</p><p>Coverage: USD stock/ETF daily prices, company fundamentals, news, earnings calendar, FRED macro series, FRED commodity prices, VIX and VIX3M (Cboe, via FRED) and live AIS vessel positions (AISStream). Option chains come from Alpaca's free indicative feed and option history from Massive's free tier, both for your own research. Not included: tick data, exchange (OPRA) option quotes, corporate-action processing, live brokerage execution or tax accounting.</p>${link("https://twelvedata.com/terms", "Twelve Data terms")} · ${link("https://www.alphavantage.co/terms_of_service/", "Alpha Vantage terms")} · ${link("https://fred.stlouisfed.org/docs/api/terms_of_use.html", "FRED terms")}</section>`;
 }
 function workspacePanel() {
   return `<section class="panel"><div class="panel-head"><h2>Workspace</h2>${button("Export full backup", "backup")}${button("Export selected prices", "prices-export")}</div><label>Paper account starting cash<input id="initial-cash" type="number" min="1" value="${account().initial}" ${account().trades.length ? "disabled" : ""}></label>${button("Set starting cash", "cash")}<small>Starting cash is editable only before the first trade. Native data lives in aperture.sqlite in your OS app-data folder.</small><details class="advanced"><summary>Advanced</summary><label>Restore a backup file (replaces the workspace)<input id="restore" type="file" accept=".json"></label></details></section>`;
@@ -3614,7 +3614,8 @@ const chains = {}; // symbol → { data, error, loading, at }
 const ivHist = {}; // symbol → { rows, error, loading, at }
 let omon = { expiry: {}, range: 10, mode: "prices" };
 let optStatus = null, // backfill_status
-  agentInfo = null; // agent_status
+  agentInfo = null, // agent_status
+  mcpConfig = null; // mcp_info
 const greekFmt = { delta: (v) => fmt(v, 2), gamma: (v) => fmt(v, 4), theta: (v) => fmt(v / 365, 3), vega: (v) => fmt(v / 100, 3) };
 const ivPct = (v) => (v == null ? "—" : (v * 100).toFixed(1) + "%");
 const shortDate = (d) => new Date(d + "T12:00:00Z").toLocaleDateString("en-US", { month: "short", day: "numeric", year: d.slice(0, 4) === String(new Date().getUTCFullYear()) ? undefined : "2-digit", timeZone: "UTC" });
@@ -3863,10 +3864,28 @@ async function loadOptStatus() {
   } catch (e) {
     optStatus = { error: message(e) };
   }
+  mcpConfig = await mcpInfo().catch(() => null);
   if (page === "Settings") {
     const el = document.getElementById("opt-panel");
     if (el) el.outerHTML = optionDataPanel();
+    const m = document.getElementById("mcp-panel");
+    if (m) m.outerHTML = mcpPanel();
   }
+}
+// ---- Settings: connect Claude (MCP) -----------------------------------------------
+function mcpPanel() {
+  if (!native) return "";
+  const c = mcpConfig;
+  const clients = c?.clients || [];
+  const copyKey = (i) => `client:${i}`;
+  const snippet = (s, i) =>
+    `<details class="mcp-snippet"${i < 2 ? " open" : ""}><summary><b>${esc(s.label)}</b>${s.kind === "file" ? ` <small>${esc(s.path)}</small>` : ""}</summary><div class="panel-head">${button("Copy", "mcp-copy", "", `data-value="${copyKey(i)}"`)}</div><pre><code>${esc(s.text)}</code></pre><small class="muted">${esc(s.note)}</small></details>`;
+  const body = !c
+    ? "<p>Checking…</p>"
+    : clients.length
+      ? `${clients.map(snippet).join("")}<p class="muted">From a terminal, <code>${esc(c.command)} --mcp-config</code> prints all of these (or <code>--mcp-config codex</code> for one).</p>`
+      : `<p class="muted">Run <code>${esc(c.command)}</code> with the argument <code>--mcp</code> (stdio).</p>`;
+  return `<section class="panel" id="mcp-panel"><div class="panel-head"><h2>Connect AI (MCP)</h2></div><p>Let Claude, Codex, Cursor, VS Code, Gemini CLI or any other MCP client research with your Aperture data: loaded prices, 13F holdings, SEC filings, option-volatility history, gs-quant results and Quant Lab runs. The AI writes a short program (or uses a quick tool like stock brief, compare or portfolio review), Aperture runs it on this computer, and only the answer goes back, so large tables cost almost nothing. It reads data only: it can't trade, change your workspace or see your keys. Downloads it asks for use your keys inside the same free-plan limits as the app.</p>${body}</section>`;
 }
 function optionDataPanel() {
   if (!native) return "";
@@ -5143,6 +5162,14 @@ async function action(act, value) {
       agentInfo = await agentRemove();
       render();
       break;
+    case "mcp-copy": {
+      const text = value?.startsWith("client:") ? mcpConfig?.clients?.[Number(value.slice(7))]?.text : mcpConfig?.[value];
+      if (text) {
+        await navigator.clipboard.writeText(text);
+        notify("Copied.");
+      }
+      break;
+    }
     case "vol-open":
       openStock(value, "VOL");
       break;

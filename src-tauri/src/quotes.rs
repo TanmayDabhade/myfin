@@ -148,8 +148,9 @@ mod tests {
         assert!(symbols(&["AA PL".into()]).is_err());
         let many: Vec<String> = (0..80).map(|i| format!("S{i}")).collect();
         assert_eq!(symbols(&many).unwrap().len(), MAX_SYMBOLS);
-        assert_eq!(subscribe("AAPL"), r#"{"symbol":"AAPL","type":"subscribe"}"#);
-        assert_eq!(unsubscribe("AAPL"), r#"{"symbol":"AAPL","type":"unsubscribe"}"#);
+        let parsed = |s: String| serde_json::from_str::<Value>(&s).unwrap();
+        assert_eq!(parsed(subscribe("AAPL")), json!({"symbol":"AAPL","type":"subscribe"}));
+        assert_eq!(parsed(unsubscribe("AAPL")), json!({"symbol":"AAPL","type":"unsubscribe"}));
         assert!(!handshake_error(401).1 && handshake_error(429).1);
         assert!(url("K").starts_with("wss://ws.finnhub.io/?token="));
     }

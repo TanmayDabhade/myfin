@@ -14,5 +14,8 @@ pub mod options;
 pub mod massive;
 pub mod recorder;
 pub mod scheduler;
+pub mod fetch;
+pub mod web;
+pub mod mcp;
 pub mod windows;
 pub mod workspace;
