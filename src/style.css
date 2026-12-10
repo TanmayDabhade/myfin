@@ -1435,3 +1435,4 @@ table.scen td:first-child { text-align: left; }
 .mcp-snippet summary { cursor: pointer; }
 .mcp-snippet summary small { margin-left: 6px; opacity: .7; word-break: break-all; }
 .mcp-snippet pre { overflow-x: auto; white-space: pre; margin: 6px 0; }
+#remote-panel .err { color: #ff8a80; }

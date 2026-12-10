@@ -63,7 +63,7 @@ import { multiLine, signedBars, coneChart, SERIES_COLORS } from "./volcharts.js"
 import { bsm, sviFit } from "./options/math.js";
 import { syntheticChain, strikeRows, nearMoney, smile, termPoints, strikeStep, DAY_MS, gammaExposure, GEX_CONVENTIONS, impliedMove, earningsMoves } from "./options/chain.js";
 import { TEMPLATES, buildTemplate, curves, extremes, positionGreeks, scenarioGrid, netPremium, lastExpiry, bookScenario, hedgeSim } from "./options/strategy.js";
-import { optionsChain, optionsHistory, backfillStatus, backfillStart, backfillPause, optionsPurge, agentStatus, agentInstall, agentRemove, mcpInfo } from "./bridge.js";
+import { optionsChain, optionsHistory, backfillStatus, backfillStart, backfillPause, optionsPurge, agentStatus, agentInstall, agentRemove, mcpInfo, mcpRemoteStatus, mcpRemoteStart, mcpRemoteStop, mcpRemoteSignout, mcpRemoteNewCode } from "./bridge.js";
 import { labInit, labPage, labAction, labPaint, labOpen } from "./quantlab/ui.js";
 import {
   load,
@@ -3203,7 +3203,7 @@ function setup() {
 function settings() {
   if (!native)
     return `<section class="panel"><div class="panel-head"><h2>Data sources</h2></div>${empty("Live data connects in the desktop app (npm run tauri dev or the installed app). This browser preview only has demo data.")}</section>${workspacePanel()}`;
-  return `<section class="panel"><div class="panel-head"><h2>Data sources</h2>${button("Save keys", "keys-save", "primary")}${button("Sync now", "sync")}</div>${["twelve", "finnhub", "alpha", "alpaca", "massive", "fred", "ais", "sec"].map((p) => keyRow(p, false)).join("")}${priceSelect()}<small>Keys are saved in credentials.json in your app-data folder (owner-only permissions), never in backups or the workspace. Environment variables ALPHA_VANTAGE_API_KEY, TWELVE_DATA_API_KEY, FINNHUB_API_KEY, ALPACA_API_KEY_ID, ALPACA_API_SECRET_KEY, MASSIVE_API_KEY, FRED_API_KEY, AISSTREAM_API_KEY and SEC_CONTACT_EMAIL override saved values. Requests stay inside each free plan: saved data is reused for 1 hour (Twelve Data), 6 hours (Alpha Vantage) or 12 hours (FRED).</small></section>${optionDataPanel()}${referencePanel()}${quantPanel()}${analystPanel()}${mcpPanel()}${workspacePanel()}<section class="panel"><div class="panel-head"><h2>Source policy & coverage</h2></div><p>Data comes only from your own provider accounts and public sources. No scraping, paywall bypass, shared credentials or quota evasion. Free access is not a redistribution license.</p><p>Coverage: USD stock/ETF daily prices, company fundamentals, news, earnings calendar, FRED macro series, FRED commodity prices, VIX and VIX3M (Cboe, via FRED) and live AIS vessel positions (AISStream). Option chains come from Alpaca's free indicative feed and option history from Massive's free tier, both for your own research. Not included: tick data, exchange (OPRA) option quotes, corporate-action processing, live brokerage execution or tax accounting.</p>${link("https://twelvedata.com/terms", "Twelve Data terms")} · ${link("https://www.alphavantage.co/terms_of_service/", "Alpha Vantage terms")} · ${link("https://fred.stlouisfed.org/docs/api/terms_of_use.html", "FRED terms")}</section>`;
+  return `<section class="panel"><div class="panel-head"><h2>Data sources</h2>${button("Save keys", "keys-save", "primary")}${button("Sync now", "sync")}</div>${["twelve", "finnhub", "alpha", "alpaca", "massive", "fred", "ais", "sec"].map((p) => keyRow(p, false)).join("")}${priceSelect()}<small>Keys are saved in credentials.json in your app-data folder (owner-only permissions), never in backups or the workspace. Environment variables ALPHA_VANTAGE_API_KEY, TWELVE_DATA_API_KEY, FINNHUB_API_KEY, ALPACA_API_KEY_ID, ALPACA_API_SECRET_KEY, MASSIVE_API_KEY, FRED_API_KEY, AISSTREAM_API_KEY and SEC_CONTACT_EMAIL override saved values. Requests stay inside each free plan: saved data is reused for 1 hour (Twelve Data), 6 hours (Alpha Vantage) or 12 hours (FRED).</small></section>${optionDataPanel()}${referencePanel()}${quantPanel()}${analystPanel()}${mcpPanel()}${remotePanel()}${workspacePanel()}<section class="panel"><div class="panel-head"><h2>Source policy & coverage</h2></div><p>Data comes only from your own provider accounts and public sources. No scraping, paywall bypass, shared credentials or quota evasion. Free access is not a redistribution license.</p><p>Coverage: USD stock/ETF daily prices, company fundamentals, news, earnings calendar, FRED macro series, FRED commodity prices, VIX and VIX3M (Cboe, via FRED) and live AIS vessel positions (AISStream). Option chains come from Alpaca's free indicative feed and option history from Massive's free tier, both for your own research. Not included: tick data, exchange (OPRA) option quotes, corporate-action processing, live brokerage execution or tax accounting.</p>${link("https://twelvedata.com/terms", "Twelve Data terms")} · ${link("https://www.alphavantage.co/terms_of_service/", "Alpha Vantage terms")} · ${link("https://fred.stlouisfed.org/docs/api/terms_of_use.html", "FRED terms")}</section>`;
 }
 function workspacePanel() {
   return `<section class="panel"><div class="panel-head"><h2>Workspace</h2>${button("Export full backup", "backup")}${button("Export selected prices", "prices-export")}</div><label>Paper account starting cash<input id="initial-cash" type="number" min="1" value="${account().initial}" ${account().trades.length ? "disabled" : ""}></label>${button("Set starting cash", "cash")}<small>Starting cash is editable only before the first trade. Native data lives in aperture.sqlite in your OS app-data folder.</small><details class="advanced"><summary>Advanced</summary><label>Restore a backup file (replaces the workspace)<input id="restore" type="file" accept=".json"></label></details></section>`;
@@ -3615,7 +3615,9 @@ const ivHist = {}; // symbol → { rows, error, loading, at }
 let omon = { expiry: {}, range: 10, mode: "prices" };
 let optStatus = null, // backfill_status
   agentInfo = null, // agent_status
-  mcpConfig = null; // mcp_info
+  mcpConfig = null, // mcp_info
+  remoteInfo = null, // mcp_remote_status
+  remotePoll = null;
 const greekFmt = { delta: (v) => fmt(v, 2), gamma: (v) => fmt(v, 4), theta: (v) => fmt(v / 365, 3), vega: (v) => fmt(v / 100, 3) };
 const ivPct = (v) => (v == null ? "—" : (v * 100).toFixed(1) + "%");
 const shortDate = (d) => new Date(d + "T12:00:00Z").toLocaleDateString("en-US", { month: "short", day: "numeric", year: d.slice(0, 4) === String(new Date().getUTCFullYear()) ? undefined : "2-digit", timeZone: "UTC" });
@@ -3865,12 +3867,58 @@ async function loadOptStatus() {
     optStatus = { error: message(e) };
   }
   mcpConfig = await mcpInfo().catch(() => null);
+  remoteInfo = await mcpRemoteStatus().catch(() => null);
   if (page === "Settings") {
     const el = document.getElementById("opt-panel");
     if (el) el.outerHTML = optionDataPanel();
     const m = document.getElementById("mcp-panel");
     if (m) m.outerHTML = mcpPanel();
+    refreshRemotePanel();
   }
+}
+function refreshRemotePanel() {
+  const r = document.getElementById("remote-panel");
+  if (r) r.outerHTML = remotePanel();
+  // While the tunnel comes up, check again every second (up to a minute).
+  clearTimeout(remotePoll);
+  if (remoteInfo?.status?.tunnel === "starting" && page === "Settings") {
+    remotePoll = setTimeout(async () => {
+      remoteInfo = await mcpRemoteStatus().catch(() => remoteInfo);
+      refreshRemotePanel();
+    }, 1000);
+  }
+}
+// ---- Settings: remote access (claude.ai, ChatGPT) --------------------------------
+function remotePanel() {
+  if (!native) return "";
+  const r = remoteInfo;
+  const st = r?.status || {};
+  const head = `<div class="panel-head"><h2>Remote access <small>claude.ai · ChatGPT · Claude mobile</small></h2>${st.running ? button("Turn off", "remote-stop") : button("Turn on", "remote-start", "primary")}</div>`;
+  const intro = `<p>Web and mobile apps can't start a program on this computer, so they need an internet address. Turning this on runs the same read-only server over HTTPS through a free Cloudflare tunnel. Each app has to sign in with an access code you create here before it can read anything, and you can sign everything out at any time. Your data goes to the AI app you connect, as with any connector. Off by default; it stops when Aperture quits.</p>`;
+  if (!r) return `<section class="panel" id="remote-panel">${head}${intro}<p>Checking…</p></section>`;
+  const tunnelLine = {
+    off: "",
+    starting: `<p class="muted">Starting the tunnel…</p>`,
+    up: "",
+    own: "",
+    missing: `<p class="err">${esc(st.error || "cloudflared isn't installed.")}</p><div class="mcp-snippet"><pre><code>${esc(r.installHint)}</code></pre></div>`,
+    failed: `<p class="err">${esc(st.error || "The tunnel failed.")}</p>`,
+  }[st.tunnel || "off"] || "";
+  const url = st.connectorUrl
+    ? `<div class="mcp-snippet"><div class="panel-head"><h3>Connector URL</h3>${button("Copy", "remote-copy", "", `data-value="${esc(st.connectorUrl)}"`)}</div><pre><code>${esc(st.connectorUrl)}</code></pre>${st.tunnel === "up" ? `<small class="muted">Quick-tunnel addresses change each time remote access starts: update the connector after turning it back on, or use your own tunnel below for a fixed address.</small>` : ""}</div>`
+    : "";
+  const live = r.code && r.codeExpires * 1000 > Date.now();
+  const code = `<div class="mcp-snippet"><div class="panel-head"><h3>Access code</h3>${button(live ? "New code" : "Get code", "remote-code", live ? "" : "primary")}</div>${
+    live
+      ? `<pre><code style="font-size:20px;letter-spacing:3px">${esc(r.code)}</code></pre><small class="muted">Enter it on the sign-in page within 10 minutes (until ${new Date(r.codeExpires * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}). It works once.</small>`
+      : `<small class="muted">Click Get code right before you connect an app, then enter it on the sign-in page. Without a code nothing can sign in, so a sign-in link someone else sends you can't be completed.</small>`
+  }</div>`;
+  const conns = r.connections?.length
+    ? `<div class="mcp-snippet"><div class="panel-head"><h3>Signed-in apps</h3>${button("Sign out all", "remote-signout")}</div><p>${r.connections.map((c) => `${esc(c.name)} <small class="muted">since ${new Date(c.since * 1000).toLocaleDateString()}</small>`).join("<br>")}</p></div>`
+    : "";
+  const how = `<details class="mcp-snippet"><summary><b>How to add it</b></summary><p><b>Claude</b> (web, desktop, mobile): Settings → Connectors → Add custom connector → paste the connector URL → Connect. Click Get code here and enter it on the sign-in page.<br><b>ChatGPT</b>: Settings → Apps &amp; Connectors → Advanced → turn on Developer mode, then Create → paste the URL, authentication OAuth → Connect. Click Get code here and enter it on the sign-in page.</p></details>`;
+  const own = `<details class="mcp-snippet"${r.publicUrl ? " open" : ""}><summary><b>Use my own tunnel</b> <small>for a fixed address</small></summary><p class="muted">Point your own HTTPS tunnel (a named Cloudflare tunnel, Tailscale Funnel, ngrok) at <code>${esc(st.localUrl ? st.localUrl.replace(/\/mcp$/, "") : "the local address shown when it's on")}</code>, enter its address and turn remote access on again. Leave empty for a quick tunnel.</p><input id="remote-url" placeholder="https://aperture.example.com" value="${esc(r.publicUrl || "")}" aria-label="Your tunnel's public URL" style="width:100%"></details>`;
+  return `<section class="panel" id="remote-panel">${head}${intro}${tunnelLine}${url}${st.running || r.connections?.length ? code : ""}${conns}${how}${own}</section>`;
 }
 // ---- Settings: connect Claude (MCP) -----------------------------------------------
 function mcpPanel() {
@@ -5152,6 +5200,27 @@ async function action(act, value) {
       for (const k of Object.keys(ivHist)) delete ivHist[k];
       optStatus = await backfillStatus();
       render();
+      break;
+    case "remote-start":
+      remoteInfo = await mcpRemoteStart($("#remote-url")?.value.trim() || "");
+      refreshRemotePanel();
+      break;
+    case "remote-stop":
+      remoteInfo = await mcpRemoteStop();
+      refreshRemotePanel();
+      break;
+    case "remote-signout":
+      remoteInfo = await mcpRemoteSignout();
+      notify("Every app is signed out.");
+      refreshRemotePanel();
+      break;
+    case "remote-code":
+      remoteInfo = await mcpRemoteNewCode();
+      refreshRemotePanel();
+      break;
+    case "remote-copy":
+      await navigator.clipboard.writeText(value);
+      notify("Copied.");
       break;
     case "agent-install":
       agentInfo = await agentInstall();
