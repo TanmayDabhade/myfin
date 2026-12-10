@@ -127,6 +127,68 @@
       const dates = [...maps[0][1].keys()].filter((d) => maps.every(([, m]) => m.has(d))).sort();
       return dates.map((d) => Object.fromEntries([["date", d], ...maps.map(([k, m]) => [k, m.get(d)])]));
     },
+    /** Exponential moving average of bars or closes (seeded with the first value). */
+    ema(x, n) {
+      const c = closes(x);
+      const k = 2 / (n + 1);
+      let prev = null;
+      return c.map((v) => (v === null ? prev : (prev = prev === null ? v : v * k + prev * (1 - k))));
+    },
+    /** Wilder's relative strength index of the last bar (0-100). */
+    rsi(x, n = 14) {
+      const c = clean(closes(x));
+      if (c.length <= n) return null;
+      let up = 0,
+        dn = 0;
+      for (let i = 1; i <= n; i++) {
+        const d = c[i] - c[i - 1];
+        d > 0 ? (up += d) : (dn -= d);
+      }
+      up /= n;
+      dn /= n;
+      for (let i = n + 1; i < c.length; i++) {
+        const d = c[i] - c[i - 1];
+        up = (up * (n - 1) + Math.max(d, 0)) / n;
+        dn = (dn * (n - 1) + Math.max(-d, 0)) / n;
+      }
+      return dn === 0 ? 100 : 100 - 100 / (1 + up / dn);
+    },
+    /** Annualized Sharpe ratio of periodic returns; rf is an annual rate. */
+    sharpe(rets, rf = 0, periods = 252) {
+      const a = clean(rets).map((r) => r - rf / periods);
+      const s = stdev(a);
+      return s > 1e-12 ? (mean(a) / s) * Math.sqrt(periods) : null;
+    },
+    /** Annualized Sortino ratio (downside deviation against 0 excess return). */
+    sortino(rets, rf = 0, periods = 252) {
+      const a = clean(rets).map((r) => r - rf / periods);
+      if (a.length < 2) return null;
+      const dd = Math.sqrt(a.reduce((s, r) => s + Math.min(r, 0) ** 2, 0) / a.length);
+      return dd > 1e-12 ? (mean(a) / dd) * Math.sqrt(periods) : null;
+    },
+    /** Compound annual growth rate from bars (by dates) or closes (252 a year). */
+    cagr(x, periods = 252) {
+      const bars = Array.isArray(x) ? x : x && x.bars;
+      const c = clean(closes(x));
+      if (c.length < 2 || !c[0]) return null;
+      let years = (c.length - 1) / periods;
+      if (bars && bars[0] && bars[0].date) years = (Date.parse(bars[bars.length - 1].date) - Date.parse(bars[0].date)) / (365.25 * 864e5);
+      return years > 0 ? (c[c.length - 1] / c[0]) ** (1 / years) - 1 : null;
+    },
+    /** Value at quantile q (0-1) with linear interpolation. */
+    quantile(a, q) {
+      const s = clean(a).sort((x, y) => x - y);
+      if (!s.length) return null;
+      const i = (s.length - 1) * q,
+        lo = Math.floor(i);
+      return s[lo] + (s[Math.min(lo + 1, s.length - 1)] - s[lo]) * (i - lo);
+    },
+    /** How many standard deviations the last value sits from the mean of the series. */
+    zscore(a) {
+      const c = clean(a);
+      const s = stdev(c);
+      return s ? (c[c.length - 1] - mean(c)) / s : null;
+    },
     round(x, d = 2) {
       return typeof x === "number" ? Math.round(x * 10 ** d) / 10 ** d : x;
     },

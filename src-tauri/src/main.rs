@@ -1380,7 +1380,7 @@ fn options_purge(b: tauri::State<Backend>, source: String) -> Result<usize, Stri
     let db = options::open(&b.data_dir.join("options.sqlite")).map_err(|e| e.to_string())?;
     options::purge(&db, &source)
 }
-/// How to connect an MCP client (Claude Code, Claude Desktop) to this app.
+/// How to connect an MCP client (Claude, Codex, Cursor, VS Code, Gemini CLI...) to this app.
 #[tauri::command]
 fn mcp_info() -> Result<Value, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1398,6 +1398,7 @@ fn mcp_info() -> Result<Value, String> {
         "claudeCode": format!("claude mcp add --scope user aperture -- \"{exe}\" --mcp"),
         "desktop": serde_json::to_string_pretty(&desktop).map_err(|e| e.to_string())?,
         "desktopConfigPath": config_path,
+        "clients": aperture::mcp::clients::as_json(&exe),
     }))
 }
 #[tauri::command]
@@ -1420,6 +1421,9 @@ fn main() {
     // Headless background run (installed by Settings → Option data): no window.
     let args: Vec<String> = std::env::args().collect();
     // MCP server for Claude and other AI clients: stdio, no window.
+    if args.iter().any(|a| a == "--mcp-config") {
+        std::process::exit(aperture::mcp::clients::cli(&args));
+    }
     if args.iter().any(|a| a == "--mcp") {
         std::process::exit(aperture::mcp::main(&args));
     }

@@ -3861,11 +3861,16 @@ async function loadOptStatus() {
 function mcpPanel() {
   if (!native) return "";
   const c = mcpConfig;
-  const snippet = (label, key, text) => `<div class="mcp-snippet"><div class="panel-head"><h3>${label}</h3>${button("Copy", "mcp-copy", "", `data-value="${key}"`)}</div><pre><code>${esc(text)}</code></pre></div>`;
+  const clients = c?.clients || [];
+  const copyKey = (i) => `client:${i}`;
+  const snippet = (s, i) =>
+    `<details class="mcp-snippet"${i < 2 ? " open" : ""}><summary><b>${esc(s.label)}</b>${s.kind === "file" ? ` <small>${esc(s.path)}</small>` : ""}</summary><div class="panel-head">${button("Copy", "mcp-copy", "", `data-value="${copyKey(i)}"`)}</div><pre><code>${esc(s.text)}</code></pre><small class="muted">${esc(s.note)}</small></details>`;
   const body = !c
     ? "<p>Checking…</p>"
-    : `${snippet("Claude Code", "claudeCode", c.claudeCode)}${snippet(`Claude Desktop <small>add to ${esc(c.desktopConfigPath || "claude_desktop_config.json")}</small>`, "desktop", c.desktop)}<p class="muted">Other MCP clients: run <code>${esc(c.command)}</code> with the argument <code>--mcp</code> (stdio).</p>`;
-  return `<section class="panel" id="mcp-panel"><div class="panel-head"><h2>Connect Claude (MCP)</h2></div><p>Let Claude, or any other MCP client, research with your Aperture data: loaded prices, 13F holdings, SEC filings, option-volatility history, gs-quant results and Quant Lab runs. Claude writes a short program, Aperture runs it on this computer, and only the answer goes back to Claude, so large tables cost almost nothing. It reads data only: it can't trade, change your workspace or see your keys. Downloads it asks for use your keys inside the same free-plan limits as the app.</p>${body}</section>`;
+    : clients.length
+      ? `${clients.map(snippet).join("")}<p class="muted">From a terminal, <code>${esc(c.command)} --mcp-config</code> prints all of these (or <code>--mcp-config codex</code> for one).</p>`
+      : `<p class="muted">Run <code>${esc(c.command)}</code> with the argument <code>--mcp</code> (stdio).</p>`;
+  return `<section class="panel" id="mcp-panel"><div class="panel-head"><h2>Connect AI (MCP)</h2></div><p>Let Claude, Codex, Cursor, VS Code, Gemini CLI or any other MCP client research with your Aperture data: loaded prices, 13F holdings, SEC filings, option-volatility history, gs-quant results and Quant Lab runs. The AI writes a short program (or uses a quick tool like stock brief, compare or portfolio review), Aperture runs it on this computer, and only the answer goes back, so large tables cost almost nothing. It reads data only: it can't trade, change your workspace or see your keys. Downloads it asks for use your keys inside the same free-plan limits as the app.</p>${body}</section>`;
 }
 function optionDataPanel() {
   if (!native) return "";
@@ -5138,12 +5143,14 @@ async function action(act, value) {
       agentInfo = await agentRemove();
       render();
       break;
-    case "mcp-copy":
-      if (mcpConfig?.[value]) {
-        await navigator.clipboard.writeText(mcpConfig[value]);
+    case "mcp-copy": {
+      const text = value?.startsWith("client:") ? mcpConfig?.clients?.[Number(value.slice(7))]?.text : mcpConfig?.[value];
+      if (text) {
+        await navigator.clipboard.writeText(text);
         notify("Copied.");
       }
       break;
+    }
     case "vol-open":
       openStock(value, "VOL");
       break;
