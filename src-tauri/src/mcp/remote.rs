@@ -373,7 +373,7 @@ body{{font:15px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backg
 main{{max-width:420px;padding:28px;border:1px solid #333;border-radius:12px;background:#1a1a1a}}h1{{font-size:20px;margin:0 0 12px}}p{{color:#bbb}}\
 input{{font:600 22px ui-monospace,monospace;letter-spacing:3px;text-transform:uppercase;width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #444;background:#0c0c0c;color:#fff;margin:8px 0 16px}}\
 button{{font:inherit;padding:9px 16px;border-radius:8px;border:1px solid #444;background:#222;color:#eee;cursor:pointer;margin-right:8px}}button.primary{{background:#2d6cdf;border-color:#2d6cdf}}\
-.err{{color:#ff8a80}}small{{color:#888}}</style></head><body><main>{body}</main></body></html>",
+.err{{color:#ff8a80}}.warn{{color:#ffd27a;border-left:3px solid #ffd27a;padding-left:10px}}small{{color:#888}}</style></head><body><main>{body}</main></body></html>",
         t = esc(title)
     );
     let mut r = (status, html).into_response();
@@ -401,13 +401,16 @@ fn urlencode(s: &str) -> String {
 
 fn approval_form(r: &AuthRequest, client: &str, error: Option<&str>) -> String {
     let hidden = |k: &str, v: &str| format!("<input type=\"hidden\" name=\"{k}\" value=\"{}\">", esc(v));
+    let dest = oauth::destination(&r.redirect_uri);
     format!(
-        "<h1>Connect {c} to Aperture?</h1><p>{c} will be able to read your Aperture data on this computer: loaded prices, holdings, filings, your paper account and notes. It can't trade or change anything.</p>\
-<p>Enter the access code shown in Aperture → Settings → Remote access.</p>{err}<form method=\"post\" action=\"/authorize\">{h}\
+        "<h1>Give {d} access to Aperture?</h1><p>The account that started this sign-in in <b>{d}</b> will be able to read your Aperture data on this computer: loaded prices, holdings, filings, your paper account and notes. It can't trade or change anything. <small>(The app calls itself “{c}”.)</small></p>\
+<p class=\"warn\"><b>Only continue if you just clicked Connect in {d} yourself.</b> If someone sent you this link, close this page: approving it would give their account your data.</p>\
+<p>In Aperture, open Settings → Remote access, click <b>Get code</b> and enter it here. Codes last 10 minutes.</p>{err}<form method=\"post\" action=\"/authorize\">{h}\
 <input name=\"pairing\" autocomplete=\"one-time-code\" autofocus required maxlength=\"12\" placeholder=\"XXXX-XXXX\" aria-label=\"Access code\">\
 <button class=\"primary\" name=\"decision\" value=\"allow\">Allow</button><button name=\"decision\" value=\"deny\" formnovalidate>Deny</button></form>\
 <p><small>Requested from {redirect}</small></p>",
         c = esc(client),
+        d = esc(dest),
         err = error.map(|e| format!("<p class=\"err\">{}</p>", esc(e))).unwrap_or_default(),
         h = [
             hidden("response_type", &r.response_type),
@@ -478,8 +481,8 @@ async fn authorize_submit(State(r): State<Arc<Remote>>, headers: HeaderMap, Form
             r.server.note(&format!("remote approved {}", client.name));
             back(vec![("code", code.as_str())])
         }
-        Approval::WrongCode => page(StatusCode::OK, "Connect to Aperture", &approval_form(&req, &client.name, Some("That code isn't right. Check Aperture → Settings → Remote access (the code changes after each connection)."))),
-        Approval::Locked(s) => page(StatusCode::TOO_MANY_REQUESTS, "Try later", &format!("<h1>Too many wrong codes</h1><p>Approvals are paused for {} more minute(s).</p>", s.div_ceil(60))),
+        Approval::WrongCode(left) => page(StatusCode::OK, "Connect to Aperture", &approval_form(&req, &client.name, Some(&format!("That code isn't right ({left} tries left before it's thrown away).")))),
+        Approval::NoCode => page(StatusCode::OK, "Connect to Aperture", &approval_form(&req, &client.name, Some("There's no valid code: it expired, was used, or had too many wrong tries. Click Get code in Aperture → Settings → Remote access and enter the new one."))),
     }
 }
 
@@ -595,7 +598,9 @@ pub fn cli(args: &[String]) -> i32 {
             if let Some(e) = &s.error {
                 eprintln!("Tunnel:     {e}");
             }
-            eprintln!("Access code: {}   (asked once when you connect; it changes after each use, and Settings → Remote access shows the current one)", h.auth.pairing_code());
+            if let Some((code, exp)) = h.auth.pairing_code().or_else(|| Some(h.auth.new_pairing_code())) {
+                eprintln!("Access code: {code}   (for the next {} min, one use; `aperture --mcp-remote-code` makes another)", exp.saturating_sub(oauth::now()).div_ceil(60));
+            }
         }
         if s.tunnel != "starting" {
             break;
@@ -679,7 +684,8 @@ mod tests {
             assert_eq!(r.status(), 200);
             assert!(r.headers()["content-security-policy"].to_str().unwrap().contains("frame-ancestors 'none'"));
             let html = r.text().await.unwrap();
-            assert!(html.contains("Connect Claude to Aperture?") && html.contains("st&lt;a&gt;te") && !html.contains("st<a>te"));
+            assert!(html.contains("Give Claude (claude.ai) access to Aperture?") && html.contains("If someone sent you this link"), "{html}");
+            assert!(html.contains("st&lt;a&gt;te") && !html.contains("st<a>te"));
             let r = http.get(format!("{base}/authorize")).query(&[("client_id", id.as_str()), ("redirect_uri", "https://evil.example/cb"), ("response_type", "code")]).send().await.unwrap();
             assert_eq!(r.status(), 400, "an unregistered redirect gets an error page, never a redirect");
 
@@ -688,9 +694,10 @@ mod tests {
             form.push(("pairing", "WRONG-CODE".into()));
             let r = http.post(format!("{base}/authorize")).form(&form).send().await.unwrap();
             assert_eq!(r.status(), 200);
-            assert!(r.text().await.unwrap().contains("isn&#39;t right"));
+            let page_text = r.text().await.unwrap();
+            assert!(page_text.contains("no valid code"), "no code was made yet");
             form.pop();
-            form.push(("pairing", h.auth.pairing_code()));
+            form.push(("pairing", h.auth.new_pairing_code().0));
             let r = http.post(format!("{base}/authorize")).form(&form).send().await.unwrap();
             assert_eq!(r.status(), 302);
             let loc = reqwest::Url::parse(r.headers()["location"].to_str().unwrap()).unwrap();

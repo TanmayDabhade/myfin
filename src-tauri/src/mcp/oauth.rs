@@ -4,9 +4,17 @@
 //! - Clients register themselves (RFC 7591), but only with redirect URIs on
 //!   the allowlist below: Claude's and ChatGPT's callbacks and loopback.
 //! - Authorization codes need PKCE S256 and last five minutes.
-//! - The person approves a connection by typing the one-time access code that
-//!   Aperture shows in Settings. The code changes after every approval, and
-//!   five wrong codes lock approvals for fifteen minutes.
+//! - The person approves a connection by typing an access code they create
+//!   in Aperture (Settings → Remote access → Get code) just before connecting.
+//!   A code lasts ten minutes, works once, and is thrown away after five wrong
+//!   tries; with no code outstanding nothing can be approved, so a sign-in
+//!   link someone else sends can't be completed with a standing secret.
+//! - The approval page names where access will go (Claude, ChatGPT or a
+//!   program on this computer) from the registered redirect, not from the
+//!   name the app chose for itself.
+//! - Several processes may share the state file (the app and
+//!   `aperture --mcp-remote`): each re-reads it when it changes, so signing
+//!   out anywhere signs out everywhere.
 //! - Access tokens last an hour; refresh tokens 30 days and rotate on use.
 //!   Only SHA-256 hashes of tokens are stored, in `mcp-remote.json`
 //!   (owner-only permissions).
@@ -14,7 +22,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -23,8 +31,9 @@ pub const ACCESS_TTL: u64 = 3600;
 pub const REFRESH_TTL: u64 = 30 * 86400;
 const CODE_TTL: u64 = 300;
 const MAX_CLIENTS: usize = 64;
-const MAX_FAILS: usize = 5;
-const LOCKOUT: u64 = 15 * 60;
+const MAX_FAILS: u32 = 5;
+/// How long an access code from Settings stays usable.
+pub const PAIRING_TTL: u64 = 600;
 /// Letters and digits that can't be confused when read aloud or typed.
 const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
@@ -46,6 +55,11 @@ struct Token {
 struct Saved {
     #[serde(default)]
     pairing: String,
+    /// Unix seconds; the code is void at or after this (0 = no code).
+    #[serde(default)]
+    pairing_expires: u64,
+    #[serde(default)]
+    pairing_fails: u32,
     #[serde(default)]
     clients: BTreeMap<String, Client>,
     /// Keyed by the token's SHA-256 (hex).
@@ -89,7 +103,8 @@ pub struct Auth {
     path: PathBuf,
     saved: Mutex<Saved>,
     codes: Mutex<HashMap<String, Grant>>,
-    fails: Mutex<VecDeque<u64>>,
+    /// The state file's (modified time, length) when this process last read or wrote it.
+    seen: Mutex<Option<(std::time::SystemTime, u64)>>,
 }
 
 pub fn now() -> u64 {
@@ -155,6 +170,17 @@ pub fn redirect_allowed(uri: &str) -> bool {
     false
 }
 
+/// Where access goes, from the redirect address (never the app's own name).
+pub fn destination(redirect: &str) -> &'static str {
+    if redirect.starts_with("https://claude.ai/") || redirect.starts_with("https://claude.com/") {
+        "Claude (claude.ai)"
+    } else if redirect.starts_with("https://chatgpt.com/") {
+        "ChatGPT (chatgpt.com)"
+    } else {
+        "a program on this computer"
+    }
+}
+
 /// Loopback redirects match whatever port the client listens on this time (RFC 8252).
 fn redirect_matches(registered: &str, given: &str) -> bool {
     if registered == given {
@@ -180,20 +206,37 @@ pub fn pkce_s256(verifier: &str) -> String {
 pub enum Approval {
     /// Redirect here (code, state and iss already added by the caller).
     Code(String),
-    WrongCode,
-    Locked(u64),
+    /// Wrong code; this many tries remain before the code is thrown away.
+    WrongCode(u32),
+    /// No valid code: get one in Aperture first.
+    NoCode,
 }
 
 impl Auth {
     pub fn open(dir: &Path) -> Self {
         let path = dir.join(FILE);
-        let mut saved: Saved = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        if saved.pairing.is_empty() {
-            saved.pairing = new_pairing();
-        }
-        let a = Auth { path, saved: Mutex::new(saved), codes: Mutex::new(HashMap::new()), fails: Mutex::new(VecDeque::new()) };
-        a.save();
+        let a = Auth { path, saved: Mutex::new(Saved::default()), codes: Mutex::new(HashMap::new()), seen: Mutex::new(None) };
+        a.sync();
         a
+    }
+
+    fn stamp(&self) -> Option<(std::time::SystemTime, u64)> {
+        std::fs::metadata(&self.path).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
+    }
+
+    /// Re-reads the state file if another process changed it.
+    fn sync(&self) {
+        let now_seen = self.stamp();
+        let Ok(mut seen) = self.seen.lock() else { return };
+        if now_seen.is_some() && *seen == now_seen {
+            return;
+        }
+        if let Some(fresh) = std::fs::read_to_string(&self.path).ok().and_then(|t| serde_json::from_str::<Saved>(&t).ok()) {
+            if let Ok(mut s) = self.saved.lock() {
+                *s = fresh;
+            }
+        }
+        *seen = now_seen;
     }
 
     fn save(&self) {
@@ -210,10 +253,17 @@ impl Auth {
             }
             let _ = std::fs::rename(&tmp, &self.path);
         }
+        drop(s);
+        if let Ok(mut seen) = self.seen.lock() {
+            *seen = self.stamp();
+        }
     }
 
-    pub fn pairing_code(&self) -> String {
-        self.saved.lock().map(|s| s.pairing.clone()).unwrap_or_default()
+    /// The access code and when it expires, if one is outstanding.
+    pub fn pairing_code(&self) -> Option<(String, u64)> {
+        self.sync();
+        let s = self.saved.lock().ok()?;
+        (!s.pairing.is_empty() && s.pairing_expires > now()).then(|| (s.pairing.clone(), s.pairing_expires))
     }
 
     pub fn port(&self) -> Option<u16> {
@@ -225,6 +275,7 @@ impl Auth {
     }
 
     pub fn remember(&self, port: Option<u16>, public_url: Option<Option<String>>) {
+        self.sync();
         if let Ok(mut s) = self.saved.lock() {
             if port.is_some() {
                 s.port = port;
@@ -238,6 +289,7 @@ impl Auth {
 
     /// Apps with a live sign-in: [{name, since}].
     pub fn connections(&self) -> Vec<Value> {
+        self.sync();
         let Ok(s) = self.saved.lock() else { return vec![] };
         let t = now();
         s.clients
@@ -247,12 +299,15 @@ impl Auth {
             .collect()
     }
 
-    /// Signs every app out and changes the access code.
+    /// Signs every app out and voids any access code.
     pub fn revoke_all(&self) {
+        self.sync();
         if let Ok(mut s) = self.saved.lock() {
             s.tokens.clear();
             s.clients.clear();
-            s.pairing = new_pairing();
+            s.pairing.clear();
+            s.pairing_expires = 0;
+            s.pairing_fails = 0;
         }
         if let Ok(mut c) = self.codes.lock() {
             c.clear();
@@ -260,16 +315,34 @@ impl Auth {
         self.save();
     }
 
-    pub fn new_pairing_code(&self) -> String {
+    /// A fresh access code, valid for PAIRING_TTL seconds.
+    pub fn new_pairing_code(&self) -> (String, u64) {
+        self.sync();
+        let out = match self.saved.lock() {
+            Ok(mut s) => {
+                s.pairing = new_pairing();
+                s.pairing_expires = now() + PAIRING_TTL;
+                s.pairing_fails = 0;
+                (s.pairing.clone(), s.pairing_expires)
+            }
+            Err(_) => (String::new(), 0),
+        };
+        self.save();
+        out
+    }
+
+    fn clear_pairing(&self) {
         if let Ok(mut s) = self.saved.lock() {
-            s.pairing = new_pairing();
+            s.pairing.clear();
+            s.pairing_expires = 0;
+            s.pairing_fails = 0;
         }
         self.save();
-        self.pairing_code()
     }
 
     /// RFC 7591 registration. Returns the client information response.
     pub fn register(&self, body: &Value) -> Result<Value, (&'static str, String)> {
+        self.sync();
         let uris: Vec<String> = body["redirect_uris"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
         if uris.is_empty() {
             return Err(("invalid_redirect_uri", "redirect_uris is required".into()));
@@ -314,6 +387,7 @@ impl Auth {
     }
 
     pub fn client(&self, id: &str) -> Option<Client> {
+        self.sync();
         self.saved.lock().ok().and_then(|s| s.clients.get(id).cloned())
     }
 
@@ -339,40 +413,30 @@ impl Auth {
         Ok(())
     }
 
-    pub fn locked_for(&self) -> u64 {
-        let t = now();
-        let Ok(mut f) = self.fails.lock() else { return 0 };
-        while f.front().is_some_and(|x| t.saturating_sub(*x) > LOCKOUT) {
-            f.pop_front();
-        }
-        if f.len() >= MAX_FAILS {
-            LOCKOUT.saturating_sub(t.saturating_sub(*f.front().unwrap_or(&t)))
-        } else {
-            0
-        }
-    }
-
     /// The person typed `typed` on the approval page.
     pub fn approve(&self, r: &AuthRequest, typed: &str) -> Approval {
-        let wait = self.locked_for();
-        if wait > 0 {
-            return Approval::Locked(wait);
-        }
         if self.check_client(r).is_err() || Self::check_request(r).is_err() {
-            return Approval::WrongCode;
+            return Approval::NoCode;
         }
-        let expected = normalize_code(&self.pairing_code());
-        if !same(&normalize_code(typed), &expected) {
-            if let Ok(mut f) = self.fails.lock() {
-                f.push_back(now());
+        let Some((expected, _)) = self.pairing_code() else { return Approval::NoCode };
+        if !same(&normalize_code(typed), &normalize_code(&expected)) {
+            let fails = match self.saved.lock() {
+                Ok(mut s) => {
+                    s.pairing_fails += 1;
+                    s.pairing_fails
+                }
+                Err(_) => MAX_FAILS,
+            };
+            if fails >= MAX_FAILS {
+                // Guessing gets five tries per code; then the code is gone.
+                self.clear_pairing();
+                return Approval::NoCode;
             }
-            return Approval::WrongCode;
-        }
-        if let Ok(mut f) = self.fails.lock() {
-            f.clear();
+            self.save();
+            return Approval::WrongCode(MAX_FAILS - fails);
         }
         // One use per code.
-        self.new_pairing_code();
+        self.clear_pairing();
         let code = random_token();
         if let Ok(mut c) = self.codes.lock() {
             let t = now();
@@ -395,6 +459,7 @@ impl Auth {
 
     /// The token endpoint. Err((status, oauth error, description)).
     pub fn token(&self, form: &HashMap<String, String>) -> Result<Value, (u16, &'static str, String)> {
+        self.sync();
         let get = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
         let client = get("client_id");
         match get("grant_type") {
@@ -438,6 +503,7 @@ impl Auth {
             return false;
         }
         let key = hash(access);
+        self.sync();
         self.saved.lock().map(|s| matches!(s.tokens.get(&key), Some(t) if t.kind == "access" && t.expires > now() && s.clients.contains_key(&t.client))).unwrap_or(false)
     }
 }
@@ -508,16 +574,18 @@ mod tests {
         assert!(a.check_client(&req).is_ok());
         assert!(a.check_client(&request(&id, "https://claude.com/api/mcp/auth_callback", &verifier)).is_err());
 
-        let first = a.pairing_code();
-        assert_eq!(a.approve(&req, "nope"), Approval::WrongCode);
+        assert_eq!(a.approve(&req, "ABCD-EFGH"), Approval::NoCode, "nothing can be approved until a code is made");
+        let (first, exp) = a.new_pairing_code();
+        assert!(exp > now() && exp <= now() + PAIRING_TTL);
+        assert_eq!(a.approve(&req, "nope"), Approval::WrongCode(4));
         let Approval::Code(code) = a.approve(&req, &first.to_lowercase().replace('-', " ")) else { panic!("approval") };
-        assert_ne!(a.pairing_code(), first, "the code is single-use");
-        assert_eq!(a.approve(&req, &first), Approval::WrongCode);
+        assert!(a.pairing_code().is_none(), "the code is single-use");
+        assert_eq!(a.approve(&req, &first), Approval::NoCode);
 
         let form = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
         // Wrong verifier burns the code.
         assert_eq!(a.token(&form(&[("grant_type", "authorization_code"), ("code", &code), ("code_verifier", &"w".repeat(50)), ("client_id", &id)])).unwrap_err().1, "invalid_grant");
-        let Approval::Code(code) = a.approve(&req, &a.pairing_code()) else { panic!() };
+        let Approval::Code(code) = a.approve(&req, &a.new_pairing_code().0) else { panic!() };
         let t = a.token(&form(&[("grant_type", "authorization_code"), ("code", &code), ("code_verifier", &verifier), ("client_id", &id), ("redirect_uri", "https://claude.ai/api/mcp/auth_callback")])).unwrap();
         assert!(a.token(&form(&[("grant_type", "authorization_code"), ("code", &code), ("code_verifier", &verifier)])).is_err(), "codes are single-use");
         let access = t["access_token"].as_str().unwrap().to_string();
@@ -537,25 +605,68 @@ mod tests {
         assert_eq!(a.token(&form(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)])).unwrap_err().1, "invalid_grant", "refresh tokens rotate");
         assert!(a.verify(t2["access_token"].as_str().unwrap()));
 
-        let code_before = a.pairing_code();
+        a.new_pairing_code();
         a.revoke_all();
         assert!(!a.verify(t2["access_token"].as_str().unwrap()));
         assert!(a.connections().is_empty());
-        assert_ne!(a.pairing_code(), code_before);
+        assert!(a.pairing_code().is_none());
         std::fs::remove_dir_all(d).ok();
     }
 
     #[test]
-    fn wrong_codes_lock_approvals() {
-        let d = dir("lock");
+    fn five_wrong_tries_burn_the_code_without_locking_anyone_out() {
+        let d = dir("burn");
         let a = Auth::open(&d);
         let id = a.register(&json!({"redirect_uris":["http://localhost/cb"]})).unwrap()["client_id"].as_str().unwrap().to_string();
         let req = request(&id, "http://localhost:4000/cb", &"x".repeat(43));
-        for _ in 0..MAX_FAILS {
-            assert_eq!(a.approve(&req, "AAAA-AAAA"), Approval::WrongCode);
+        let (code, _) = a.new_pairing_code();
+        for left in (1..MAX_FAILS).rev() {
+            assert_eq!(a.approve(&req, "AAAA-AAAA"), Approval::WrongCode(left));
         }
-        assert!(matches!(a.approve(&req, &a.pairing_code()), Approval::Locked(s) if s > 0), "even the right code waits out the lock");
+        assert_eq!(a.approve(&req, "AAAA-AAAA"), Approval::NoCode);
+        assert_eq!(a.approve(&req, &code), Approval::NoCode, "the burned code is gone");
+        let (fresh, _) = a.new_pairing_code();
+        assert!(matches!(a.approve(&req, &fresh), Approval::Code(_)), "a new code works at once: no lockout");
         std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn expired_codes_are_refused() {
+        let d = dir("expire");
+        let a = Auth::open(&d);
+        let id = a.register(&json!({"redirect_uris":["http://localhost/cb"]})).unwrap()["client_id"].as_str().unwrap().to_string();
+        let (code, _) = a.new_pairing_code();
+        a.saved.lock().unwrap().pairing_expires = now() - 1;
+        assert_eq!(a.approve(&request(&id, "http://localhost/cb", &"x".repeat(43)), &code), Approval::NoCode);
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn signing_out_in_one_process_signs_out_the_other() {
+        let d = dir("share");
+        let server = Auth::open(&d); // e.g. `aperture --mcp-remote`
+        let id = server.register(&json!({"redirect_uris":["https://claude.ai/api/mcp/auth_callback"]})).unwrap()["client_id"].as_str().unwrap().to_string();
+        let verifier = "v".repeat(50);
+        let req = request(&id, "https://claude.ai/api/mcp/auth_callback", &verifier);
+        let app = Auth::open(&d); // the desktop app's Settings
+        let (code, _) = app.new_pairing_code();
+        let Approval::Code(grant) = server.approve(&req, &code) else { panic!("the server sees the app's new code") };
+        let form: HashMap<String, String> = [("grant_type", "authorization_code"), ("code", grant.as_str()), ("code_verifier", verifier.as_str())].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let t = server.token(&form).unwrap();
+        let access = t["access_token"].as_str().unwrap();
+        assert!(server.verify(access));
+        assert_eq!(app.connections().len(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        app.revoke_all();
+        assert!(!server.verify(access), "revocation reaches the other process");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn the_destination_comes_from_the_redirect_not_the_name() {
+        assert_eq!(destination("https://chatgpt.com/connector/oauth/abc"), "ChatGPT (chatgpt.com)");
+        assert_eq!(destination("https://claude.ai/api/mcp/auth_callback"), "Claude (claude.ai)");
+        assert_eq!(destination("http://127.0.0.1:9/cb"), "a program on this computer");
     }
 
     #[test]

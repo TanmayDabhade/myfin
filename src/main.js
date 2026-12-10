@@ -3894,7 +3894,7 @@ function remotePanel() {
   const r = remoteInfo;
   const st = r?.status || {};
   const head = `<div class="panel-head"><h2>Remote access <small>claude.ai · ChatGPT · Claude mobile</small></h2>${st.running ? button("Turn off", "remote-stop") : button("Turn on", "remote-start", "primary")}</div>`;
-  const intro = `<p>Web and mobile apps can't start a program on this computer, so they need an internet address. Turning this on runs the same read-only server over HTTPS through a free Cloudflare tunnel. Each app has to sign in with the access code below before it can read anything, and you can sign everything out at any time. Your data goes to the AI app you connect, as with any connector. Off by default; it stops when Aperture quits.</p>`;
+  const intro = `<p>Web and mobile apps can't start a program on this computer, so they need an internet address. Turning this on runs the same read-only server over HTTPS through a free Cloudflare tunnel. Each app has to sign in with an access code you create here before it can read anything, and you can sign everything out at any time. Your data goes to the AI app you connect, as with any connector. Off by default; it stops when Aperture quits.</p>`;
   if (!r) return `<section class="panel" id="remote-panel">${head}${intro}<p>Checking…</p></section>`;
   const tunnelLine = {
     off: "",
@@ -3907,11 +3907,16 @@ function remotePanel() {
   const url = st.connectorUrl
     ? `<div class="mcp-snippet"><div class="panel-head"><h3>Connector URL</h3>${button("Copy", "remote-copy", "", `data-value="${esc(st.connectorUrl)}"`)}</div><pre><code>${esc(st.connectorUrl)}</code></pre>${st.tunnel === "up" ? `<small class="muted">Quick-tunnel addresses change each time remote access starts: update the connector after turning it back on, or use your own tunnel below for a fixed address.</small>` : ""}</div>`
     : "";
-  const code = `<div class="mcp-snippet"><div class="panel-head"><h3>Access code</h3>${button("New code", "remote-code")}</div><pre><code style="font-size:20px;letter-spacing:3px">${esc(r.code || "")}</code></pre><small class="muted">The sign-in page asks for this once per app. It changes after each use.</small></div>`;
+  const live = r.code && r.codeExpires * 1000 > Date.now();
+  const code = `<div class="mcp-snippet"><div class="panel-head"><h3>Access code</h3>${button(live ? "New code" : "Get code", "remote-code", live ? "" : "primary")}</div>${
+    live
+      ? `<pre><code style="font-size:20px;letter-spacing:3px">${esc(r.code)}</code></pre><small class="muted">Enter it on the sign-in page within 10 minutes (until ${new Date(r.codeExpires * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}). It works once.</small>`
+      : `<small class="muted">Click Get code right before you connect an app, then enter it on the sign-in page. Without a code nothing can sign in, so a sign-in link someone else sends you can't be completed.</small>`
+  }</div>`;
   const conns = r.connections?.length
     ? `<div class="mcp-snippet"><div class="panel-head"><h3>Signed-in apps</h3>${button("Sign out all", "remote-signout")}</div><p>${r.connections.map((c) => `${esc(c.name)} <small class="muted">since ${new Date(c.since * 1000).toLocaleDateString()}</small>`).join("<br>")}</p></div>`
     : "";
-  const how = `<details class="mcp-snippet"><summary><b>How to add it</b></summary><p><b>Claude</b> (web, desktop, mobile): Settings → Connectors → Add custom connector → paste the connector URL → Connect, then enter the access code.<br><b>ChatGPT</b>: Settings → Apps &amp; Connectors → Advanced → turn on Developer mode, then Create → paste the URL, authentication OAuth → Connect, then enter the access code.</p></details>`;
+  const how = `<details class="mcp-snippet"><summary><b>How to add it</b></summary><p><b>Claude</b> (web, desktop, mobile): Settings → Connectors → Add custom connector → paste the connector URL → Connect. Click Get code here and enter it on the sign-in page.<br><b>ChatGPT</b>: Settings → Apps &amp; Connectors → Advanced → turn on Developer mode, then Create → paste the URL, authentication OAuth → Connect. Click Get code here and enter it on the sign-in page.</p></details>`;
   const own = `<details class="mcp-snippet"${r.publicUrl ? " open" : ""}><summary><b>Use my own tunnel</b> <small>for a fixed address</small></summary><p class="muted">Point your own HTTPS tunnel (a named Cloudflare tunnel, Tailscale Funnel, ngrok) at <code>${esc(st.localUrl ? st.localUrl.replace(/\/mcp$/, "") : "the local address shown when it's on")}</code>, enter its address and turn remote access on again. Leave empty for a quick tunnel.</p><input id="remote-url" placeholder="https://aperture.example.com" value="${esc(r.publicUrl || "")}" aria-label="Your tunnel's public URL" style="width:100%"></details>`;
   return `<section class="panel" id="remote-panel">${head}${intro}${tunnelLine}${url}${st.running || r.connections?.length ? code : ""}${conns}${how}${own}</section>`;
 }
@@ -5206,7 +5211,7 @@ async function action(act, value) {
       break;
     case "remote-signout":
       remoteInfo = await mcpRemoteSignout();
-      notify("Every app is signed out, and the access code changed.");
+      notify("Every app is signed out.");
       refreshRemotePanel();
       break;
     case "remote-code":

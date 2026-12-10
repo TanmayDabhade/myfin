@@ -1533,9 +1533,11 @@ fn remote_view(b: &Backend) -> Result<Value, String> {
         None => (json!({ "running": false, "tunnel": "off" }), None),
     };
     let auth = auth.unwrap_or_else(|| std::sync::Arc::new(aperture::mcp::oauth::Auth::open(&b.data_dir)));
+    let code = auth.pairing_code();
     Ok(json!({
         "status": status,
-        "code": auth.pairing_code(),
+        "code": code.as_ref().map(|c| c.0.clone()),
+        "codeExpires": code.map(|c| c.1),
         "connections": auth.connections(),
         "publicUrl": auth.public_url(),
         "cloudflared": aperture::mcp::remote::find_cloudflared().is_some(),
@@ -1601,6 +1603,16 @@ fn main() {
     // Headless background run (installed by Settings → Option data): no window.
     let args: Vec<String> = std::env::args().collect();
     // MCP server for Claude and other AI clients: stdio, no window.
+    if args.iter().any(|a| a == "--mcp-remote-code") {
+        let dir = args.iter().position(|a| a == "--data").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from).or_else(aperture::mcp::store::default_data_dir);
+        let Some(dir) = dir.filter(|d| d.is_dir()) else {
+            eprintln!("aperture --mcp-remote-code: can't find the data folder; pass --data <folder>");
+            std::process::exit(2);
+        };
+        let (code, _) = aperture::mcp::oauth::Auth::open(&dir).new_pairing_code();
+        println!("{code}");
+        std::process::exit(0);
+    }
     if args.iter().any(|a| a == "--mcp-remote") {
         std::process::exit(aperture::mcp::remote::cli(&args));
     }

@@ -32,21 +32,23 @@ tool_timeout_sec = 600   # Codex's default is 60 s; programs that download on fr
 Web and mobile apps can only reach an HTTPS address; they can't start a program on your computer. Settings → Remote access turns on the same server over Streamable HTTP:
 
 1. Install `cloudflared` once (`brew install cloudflared` on a Mac, `winget install --id Cloudflare.cloudflared` on Windows). Aperture starts a free Cloudflare quick tunnel; no Cloudflare account is needed.
-2. Click **Turn on**. Settings shows the connector URL (`https://<random>.trycloudflare.com/mcp`) and an access code.
+2. Click **Turn on**. Settings shows the connector URL (`https://<random>.trycloudflare.com/mcp`).
 3. **Claude** (web, desktop or mobile): Settings → Connectors → Add custom connector → paste the URL → Connect. **ChatGPT**: Settings → Apps & Connectors → Advanced → Developer mode, then Create → paste the URL, authentication OAuth.
-4. The sign-in page asks for the access code. Enter it and the app is connected.
+4. The sign-in page asks for an access code. Click **Get code** in Settings and enter it. The app is connected.
 
 Quick-tunnel addresses change every time remote access starts. For a fixed address, run your own tunnel (a named Cloudflare tunnel, Tailscale Funnel, ngrok) to the local address Settings shows, and enter its URL under "Use my own tunnel".
 
-Without the window: `aperture --mcp-remote [--port N] [--public-url https://…] [--no-tunnel] [--tools core]` prints the URL and access code and runs until Ctrl-C.
+Without the window: `aperture --mcp-remote [--port N] [--public-url https://…] [--no-tunnel] [--tools core]` prints the URL and an access code and runs until Ctrl-C. `aperture --mcp-remote-code` prints a new code.
 
 How it's protected:
 
 - The server listens on 127.0.0.1 only; the tunnel is the one way in, and it's off by default and stops when Aperture quits.
 - Every MCP request needs an OAuth 2.1 access token. Aperture is its own authorization server: protected-resource metadata (RFC 9728), authorization-server metadata (RFC 8414) with `iss` in responses (RFC 9207), dynamic client registration (RFC 7591), PKCE S256 only, and form-encoded token requests.
 - Clients can register only Claude's (`https://claude.ai/api/mcp/auth_callback`, `https://claude.com/…`) and ChatGPT's (`https://chatgpt.com/connector_platform_oauth_redirect`, `https://chatgpt.com/connector/oauth/…`) callbacks, or loopback for local clients. A request with any other redirect gets an error page, never a redirect.
-- Each connection is approved with the access code shown in Aperture. The code changes after every approval; five wrong codes pause approvals for 15 minutes.
-- Access tokens last an hour, refresh tokens 30 days and rotate on each use. Only SHA-256 hashes are stored, in `mcp-remote.json` (owner-only). Settings → Sign out all ends every session and changes the code.
+- Each connection is approved with an access code made on demand in Aperture (Get code). A code lasts 10 minutes, works once, and is thrown away after five wrong tries, so guessing gets nowhere and nobody can lock you out. With no code outstanding nothing can be approved, which stops a sign-in link from someone else's Claude or ChatGPT account being completed with a standing secret.
+- The sign-in page names where access goes (Claude, ChatGPT or a program on this computer) from the registered redirect, not the name the app gave itself, and warns not to continue from a link someone sent.
+- The app and a separate `aperture --mcp-remote` share `mcp-remote.json` and re-read it when it changes, so signing out anywhere signs out everywhere.
+- Access tokens last an hour, refresh tokens 30 days and rotate on each use. Only SHA-256 hashes are stored, in `mcp-remote.json` (owner-only). Settings → Sign out all ends every session and voids any code.
 - The sign-in page sends a strict Content-Security-Policy and can't be framed.
 - The tools are the same read-only set with the same sandbox and limits. Whatever a tool returns goes to the AI app you connected, as with any connector.
 
