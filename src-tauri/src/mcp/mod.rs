@@ -13,13 +13,20 @@
 //! a built-in program from recipes.js run through the same sandbox.
 //! `--tools core` (or APERTURE_MCP_TOOLS=core) serves only the core three.
 //!
+//! Change tools (aperture_trade, aperture_watchlist, aperture_note,
+//! aperture_alert) work only at the level the user chose in the app
+//! (actions.rs). On stdio, a client that supports elicitation is asked to
+//! confirm each paper trade with the user.
+//!
 //! Requests run concurrently; `notifications/cancelled` stops a running
 //! call; every call has a deadline. Data is read where the desktop app keeps
 //! it, and downloads share the app's cache and free-plan budgets.
+pub mod actions;
 pub mod api;
 pub mod clients;
 pub mod docs;
 pub mod oauth;
+pub mod quantlab;
 pub mod remote;
 pub mod sandbox;
 pub mod store;
@@ -28,7 +35,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use store::Stop;
@@ -46,6 +53,13 @@ pub struct Server {
     log: Option<PathBuf>,
     /// Serve only aperture_run, aperture_sql and aperture_docs.
     core_only: bool,
+    /// Messages to the client, for requests the server starts (stdio only).
+    outbound: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
+    /// Server-started requests waiting for the client's answer.
+    pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>,
+    next_id: AtomicU64,
+    /// The connected client's name and whether it can ask the user (elicitation).
+    client: Mutex<(String, bool)>,
 }
 
 /// Entry point for `aperture --mcp`. Returns the process exit code.
@@ -80,6 +94,9 @@ pub fn main(args: &[String]) -> i32 {
 
 async fn serve(server: Arc<Server>) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    if let Ok(mut o) = server.outbound.lock() {
+        *o = Some(tx.clone());
+    }
     let writer = tokio::spawn(async move {
         let mut out = tokio::io::stdout();
         while let Some(line) = rx.recv().await {
@@ -131,6 +148,9 @@ async fn serve(server: Arc<Server>) {
         flag.store(true, Ordering::Relaxed);
     }
     drop(tx);
+    if let Ok(mut o) = server.outbound.lock() {
+        o.take();
+    }
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), writer).await;
 }
 
@@ -150,8 +170,10 @@ fn text_result(text: String, is_error: bool) -> Value {
 pub fn tools(core_only: bool) -> Value {
     let mut all = core_tools();
     if !core_only {
-        if let (Value::Array(a), Value::Array(q)) = (&mut all, quick_tools()) {
-            a.extend(q);
+        for more in [quick_tools(), change_tools()] {
+            if let (Value::Array(a), Value::Array(q)) = (&mut all, more) {
+                a.extend(q);
+            }
         }
     }
     all
@@ -212,6 +234,64 @@ fn quick_tools() -> Value {
             "query": { "type": "string", "description": "Ticker or company name" },
             "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Results (default 12)." }
         }), &["query"])
+    ])
+}
+
+fn change(name: &str, title: &str, description: &str, properties: Value, required: &[&str], destructive: bool) -> Value {
+    json!({
+        "name": name,
+        "title": title,
+        "description": description,
+        "inputSchema": { "type": "object", "properties": properties, "required": required, "additionalProperties": false },
+        "annotations": { "title": title, "readOnlyHint": false, "destructiveHint": destructive, "idempotentHint": false, "openWorldHint": false }
+    })
+}
+
+/// Tools that change the workspace. Listed always, so the model can tell
+/// the user how to allow them; they refuse until the user has.
+fn change_tools() -> Value {
+    let syms = json!({ "type": "array", "items": { "type": "string" }, "maxItems": 25, "description": "Tickers" });
+    json!([
+        change("aperture_backtest", "Backtest a strategy (Quant Lab)", docs::T_BACKTEST, json!({
+            "symbol": { "type": "string", "description": "Ticker, e.g. AAPL" },
+            "template": { "type": "string", "description": "A Quant Lab template id (default price_sma). ap.lab.templates() in aperture_run lists them with their parameter ranges." },
+            "params": { "type": "object", "description": "Template parameters, e.g. {\"period\": 50}; missing ones take the template's defaults." },
+            "strategy": { "type": "object", "description": "Instead of a template: a strategy in the Quant Lab DSL (aperture_docs topic api, under ap.lab.backtest)." },
+            "sweep": { "type": "object", "description": "Instead: a parameter sweep, {template, ranges: {param: {from, to, step}}}." },
+            "benchmark": { "type": "string", "description": "Default SPY." },
+            "cash": { "type": "number", "description": "Starting cash (default 100000)." },
+            "commissionBps": { "type": "number", "description": "Default 1." },
+            "slippageBps": { "type": "number", "description": "Default 5." },
+            "folds": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Walk-forward folds in validation (default 4)." },
+            "minTrades": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Closed trades needed to rank (default 5)." },
+            "budget": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Most sweep candidates (default 300)." },
+            "top": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Sweep rows returned (default 10)." },
+            "save": { "type": "boolean", "description": "Save it as a Quant Lab experiment the user can open in the app (needs Research access)." }
+        }), &["symbol"], false),
+        change("aperture_trade", "Paper trade", docs::T_TRADE, json!({
+            "symbol": { "type": "string", "description": "Ticker, or an OCC option symbol such as AAPL261218C00250000" },
+            "side": { "type": "string", "enum": ["buy", "sell"] },
+            "qty": { "type": "number", "description": "Shares, or whole option contracts" },
+            "price": { "type": "number", "description": "Fill price per share (option: premium per share). Default for shares: the last stored close." },
+            "fee": { "type": "number", "description": "Commission in USD (default 0 for shares, 0.65 per option contract)." },
+            "reason": { "type": "string", "description": "Why: one or two sentences, saved with the trade in the journal." },
+            "preview": { "type": "boolean", "description": "Check the order and show cash and position after it, without placing it." }
+        }), &["symbol", "side", "qty", "reason"], false),
+        change("aperture_watchlist", "Edit the watchlist", docs::T_WATCHLIST, json!({
+            "add": syms.clone(),
+            "remove": syms
+        }), &[], false),
+        change("aperture_note", "Add to a research journal", docs::T_NOTE, json!({
+            "symbol": { "type": "string", "description": "Ticker" },
+            "text": { "type": "string", "description": "What to add (at most 4000 characters). Plain text." }
+        }), &["symbol", "text"], false),
+        change("aperture_alert", "Price alerts", docs::T_ALERT, json!({
+            "action": { "type": "string", "enum": ["list", "add", "remove"], "description": "Default list." },
+            "symbol": { "type": "string", "description": "Ticker (add)" },
+            "direction": { "type": "string", "enum": ["above", "below"], "description": "Trigger when the close is at or above / at or below target (add)" },
+            "target": { "type": "number", "description": "Price (add)" },
+            "id": { "type": "string", "description": "Alert id from list (remove)" }
+        }), &[], true)
     ])
 }
 
@@ -356,7 +436,58 @@ pub fn tsv(rows: &store::Rows, cell_max: usize) -> String {
 
 impl Server {
     pub fn new(ctx: Arc<api::Ctx>, log: Option<PathBuf>, core_only: bool) -> Arc<Self> {
-        Arc::new(Server { ctx, running: Mutex::new(HashMap::new()), log, core_only })
+        Arc::new(Server {
+            ctx,
+            running: Mutex::new(HashMap::new()),
+            log,
+            core_only,
+            outbound: Mutex::new(None),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            client: Mutex::new(("AI assistant".into(), false)),
+        })
+    }
+
+    /// Asks the user through the client (MCP elicitation). None when the
+    /// client can't ask (no elicitation support, or not on stdio); otherwise
+    /// the client's result: {action: accept|decline|cancel, content}.
+    async fn elicit(&self, message: &str, schema: Value, cancelled: &AtomicBool) -> Option<Value> {
+        let can = self.client.lock().map(|c| c.1).unwrap_or(false);
+        let tx = self.outbound.lock().ok()?.clone()?;
+        if !can {
+            return None;
+        }
+        let id = format!("aperture-ask-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let (otx, mut orx) = tokio::sync::oneshot::channel();
+        self.pending.lock().ok()?.insert(json!(id).to_string(), otx);
+        let req = json!({ "jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": { "message": message, "requestedSchema": schema } });
+        if tx.send(req.to_string()).is_err() {
+            return None;
+        }
+        // Wait up to 10 minutes for the user, stopping if the call is cancelled.
+        let deadline = Instant::now() + std::time::Duration::from_secs(600);
+        let out = loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(250), &mut orx).await {
+                Ok(Ok(v)) => break Some(v),
+                Ok(Err(_)) => break None,
+                Err(_) if cancelled.load(Ordering::Relaxed) || Instant::now() > deadline => break Some(json!({ "action": "cancel" })),
+                Err(_) => {}
+            }
+        };
+        if let Ok(mut p) = self.pending.lock() {
+            p.remove(&json!(id).to_string());
+        }
+        out
+    }
+
+    fn client_name(&self) -> String {
+        let stdio = self.outbound.lock().map(|o| o.is_some()).unwrap_or(false);
+        let name = self.client.lock().map(|c| c.0.clone()).unwrap_or_default();
+        if stdio && !name.trim().is_empty() {
+            name.chars().filter(|c| !c.is_control()).take(40).collect()
+        } else {
+            "AI assistant".into()
+        }
     }
 
     pub fn note(&self, line: &str) {
@@ -372,6 +503,15 @@ impl Server {
         let method = msg.get("method").and_then(Value::as_str);
         let id = msg.get("id").cloned();
         let Some(method) = method else {
+            // The client's answer to a request this server sent (elicitation).
+            if let Some(i) = &id {
+                if msg.get("result").is_some() || msg.get("error").is_some() {
+                    if let Some(tx) = self.pending.lock().ok().and_then(|mut p| p.remove(&i.to_string())) {
+                        let _ = tx.send(msg.get("result").cloned().unwrap_or(json!({ "action": "cancel" })));
+                    }
+                    return None;
+                }
+            }
             // A response to something we never sent, or junk.
             return id.filter(|_| msg.get("result").is_none() && msg.get("error").is_none()).map(|i| error(i, -32600, "Invalid request"));
         };
@@ -390,7 +530,12 @@ impl Server {
             "initialize" => {
                 let asked = params["protocolVersion"].as_str().unwrap_or("");
                 let version = if PROTOCOL_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSIONS[0] };
-                self.note(&format!("initialize client={} protocol={version}", params["clientInfo"]["name"].as_str().unwrap_or("?")));
+                let name = params["clientInfo"]["title"].as_str().or(params["clientInfo"]["name"].as_str()).unwrap_or("").to_string();
+                let elicits = params["capabilities"].get("elicitation").is_some_and(|e| e.is_object());
+                if let Ok(mut c) = self.client.lock() {
+                    *c = (name, elicits);
+                }
+                self.note(&format!("initialize client={} protocol={version} elicitation={elicits}", params["clientInfo"]["name"].as_str().unwrap_or("?")));
                 reply(
                     id,
                     json!({
@@ -494,7 +639,15 @@ impl Server {
                 }
                 let timeout = int("timeout_s", 120, 1, 600);
                 let max_chars = int("max_chars", 24_000, 500, 200_000) as usize;
-                Ok(self.run_program(code.to_string(), timeout, max_chars, cancelled).await)
+                let code = if quantlab::wanted(code) {
+                    match quantlab::bundle() {
+                        Ok(b) => format!("{b}\n{code}"),
+                        Err(e) => return Ok((format!("Error: the Quant Lab engine didn't load: {e}"), true)),
+                    }
+                } else {
+                    code.to_string()
+                };
+                Ok(self.run_program(code, timeout, max_chars, cancelled).await)
             }
             "aperture_sql" => {
                 let query = args["query"].as_str().ok_or((-32602, "query is required".to_string()))?.to_string();
@@ -523,6 +676,8 @@ impl Server {
                 }
                 Ok((self.docs(topic).await, false))
             }
+            "aperture_trade" | "aperture_watchlist" | "aperture_note" | "aperture_alert" if !self.core_only => Ok(self.change(name, args.clone(), cancelled).await),
+            "aperture_backtest" if !self.core_only => Ok(self.backtest(args.clone(), cancelled).await),
             other => match other.strip_prefix("aperture_").filter(|q| !self.core_only && QUICK.contains(q)) {
                 Some(q) => {
                     let mut a = if args.is_object() { args.clone() } else { json!({}) };
@@ -535,6 +690,124 @@ impl Server {
                 None => Err((-32602, format!("Unknown tool: {other}"))),
             },
         }
+    }
+
+    /// Runs a change tool: checks the user's access level, asks the user to
+    /// confirm a trade when the client can, and saves through wsdb.
+    async fn change(&self, name: &str, args: Value, cancelled: Arc<AtomicBool>) -> (String, bool) {
+        use actions::Level;
+        let need = match name {
+            "aperture_trade" => Level::Trade,
+            "aperture_alert" if args["action"].as_str().unwrap_or("list") == "list" => Level::Off,
+            _ => Level::Research,
+        };
+        if let Err(e) = actions::require(&self.ctx.dir, need) {
+            return (format!("Error: {e}"), true);
+        }
+        let stop = Stop { cancelled: cancelled.clone(), deadline: Instant::now() + std::time::Duration::from_secs(120) };
+        let mut session = api::Session::new(self.ctx.clone(), stop);
+        let fmt = |r: Result<Value, String>| match r {
+            Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false),
+            Err(e) => (format!("Error: {e}"), true),
+        };
+        if name != "aperture_trade" {
+            let (n, client) = (name.to_string(), self.client_name());
+            let r = tokio::task::spawn_blocking(move || match n.as_str() {
+                "aperture_watchlist" => actions::watchlist(&mut session, &args),
+                "aperture_note" => actions::note(&mut session, &args, &client),
+                _ => actions::alert(&mut session, &args),
+            })
+            .await
+            .unwrap_or_else(|_| Err("internal error".into()));
+            return fmt(r);
+        }
+        let preview_only = args["preview"].as_bool().unwrap_or(false);
+        let prepared = tokio::task::spawn_blocking(move || actions::prepare_trade(&mut session, &args).map(|o| (o, session))).await;
+        let (order, session) = match prepared {
+            Ok(Ok(x)) => x,
+            Ok(Err(e)) => return (format!("Error: {e}"), true),
+            Err(_) => return ("Error: internal error".into(), true),
+        };
+        if preview_only {
+            let mut p = order.preview;
+            p["placed"] = json!(false);
+            p["summary"] = json!(order.summary);
+            return fmt(Ok(p));
+        }
+        let schema = json!({ "type": "object", "properties": { "confirm": { "type": "boolean", "title": "Place this paper trade", "description": "Simulated: no real order is sent.", "default": false } }, "required": ["confirm"] });
+        let msg = format!("Place this paper trade in Aperture?\n\n{}\n\nReason: {}", order.summary, order.trade.note);
+        match self.elicit(&msg, schema, &cancelled).await {
+            None => {}
+            Some(r) if r["action"] == "accept" && r["content"]["confirm"] == true => {}
+            Some(r) => {
+                self.note(&format!("aperture_trade not confirmed ({})", r["action"].as_str().unwrap_or("?")));
+                return (format!("Not placed: the user {} the paper trade ({}). Don't place it again unless they ask.", if r["action"] == "decline" || r["action"] == "accept" { "declined" } else { "dismissed" }, order.summary), true);
+            }
+        }
+        let placed = tokio::task::spawn_blocking(move || actions::place_trade(&session, order)).await.unwrap_or_else(|_| Err("internal error".into()));
+        fmt(placed)
+    }
+
+    /// A Quant Lab backtest on the app's own engine; with `save`, the
+    /// experiment is stored for the user to open in Quant Lab.
+    async fn backtest(&self, args: Value, cancelled: Arc<AtomicBool>) -> (String, bool) {
+        let save = args["save"].as_bool().unwrap_or(false);
+        if save {
+            if let Err(e) = actions::require(&self.ctx.dir, actions::Level::Research) {
+                return (format!("Error: {e} (Or run it again without save.)"), true);
+            }
+        }
+        let bundle = match quantlab::bundle() {
+            Ok(b) => b,
+            Err(e) => return (format!("Error: the Quant Lab engine didn't load: {e}"), true),
+        };
+        let mut a = if args.is_object() { args } else { json!({}) };
+        if let Some(o) = a.as_object_mut() {
+            o.retain(|k, _| !k.starts_with("__"));
+        }
+        let code = format!("{bundle}\nreturn JSON.stringify(await __bt.run({a}));");
+        let stop = Stop { cancelled, deadline: Instant::now() + std::time::Duration::from_secs(300) };
+        let started = Instant::now();
+        let out = sandbox::spawn(api::Session::new(self.ctx.clone(), stop), code).await;
+        if let Some(e) = out.error {
+            return (format!("Error: {e}"), true);
+        }
+        let v: Value = match out.text.as_deref().map(serde_json::from_str::<Value>) {
+            Some(Ok(v)) => v,
+            _ => return ("Error: the backtest returned nothing".into(), true),
+        };
+        let mut summary = v["summary"].clone();
+        if save {
+            let (dir, records) = (self.ctx.dir.clone(), v["records"].as_array().cloned().unwrap_or_default());
+            let saved = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let c = rusqlite::Connection::open(dir.join(crate::legacy::DB)).map_err(|e| e.to_string())?;
+                c.busy_timeout(std::time::Duration::from_secs(15)).map_err(|e| e.to_string())?;
+                c.execute_batch(crate::lab::SCHEMA).map_err(|e| e.to_string())?;
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+                for r in records {
+                    let kind = r["kind"].as_str().unwrap_or("");
+                    if kind != "snapshot" && kind != "experiment" {
+                        return Err("unexpected record".into());
+                    }
+                    let res = crate::lab::put(&c, kind, r["id"].as_str().unwrap_or(""), r["parent"].as_str(), r["text"].as_str().unwrap_or(""), r["immutable"] == true, now);
+                    // A dataset is named by its content's hash: one already saved holds the same bars.
+                    match res {
+                        Err(e) if kind == "snapshot" && e.contains("already recorded") => {}
+                        other => other?,
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap_or_else(|_| Err("internal error".into()));
+            match saved {
+                Ok(()) => summary["saved"] = json!("Saved as a Quant Lab experiment. In Aperture, open Quant Lab to see it, compare candidates, and freeze a selection to evaluate its holdout once."),
+                Err(e) => summary["saved"] = json!(format!("Not saved: {e}")),
+            }
+        }
+        let mut text = clip(&serde_json::to_string_pretty(&summary).unwrap_or_default(), 40_000);
+        text.push_str(&format!("\n[{:.2} s{}]", started.elapsed().as_secs_f64(), if out.network > 0 { format!(", {} download(s)", out.network) } else { String::new() }));
+        (text, false)
     }
 
     /// Runs a program in the sandbox and formats its result for the model.
@@ -578,7 +851,7 @@ mod tests {
     fn server(dir: &std::path::Path) -> (tokio::runtime::Runtime, Arc<Server>) {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let ctx = api::Ctx::new(dir.to_path_buf(), rt.handle().clone());
-        (rt, Arc::new(Server { ctx, running: Mutex::new(HashMap::new()), log: None, core_only: false }))
+        (rt, Server::new(ctx, None, false))
     }
 
     fn rpc(rt: &tokio::runtime::Runtime, s: &Arc<Server>, msg: Value) -> Option<Value> {
@@ -608,7 +881,7 @@ mod tests {
         assert_eq!(names, ["aperture_run", "aperture_sql", "aperture_docs"]);
         let all = tools(false);
         let all = all.as_array().unwrap();
-        assert_eq!(all.len(), 3 + QUICK.len());
+        assert_eq!(all.len(), 3 + QUICK.len() + 5);
         for q in QUICK {
             assert!(all.iter().any(|t| t["name"] == format!("aperture_{q}")), "{q}");
             assert!(RECIPES.contains(&format!("    {q}(a) {{")), "recipes.js defines {q}");
@@ -616,7 +889,8 @@ mod tests {
         let mut total = 0;
         for x in all {
             assert_eq!(x["inputSchema"]["type"], "object");
-            assert_eq!(x["annotations"]["readOnlyHint"], true);
+            let writes = ["aperture_backtest", "aperture_trade", "aperture_watchlist", "aperture_note", "aperture_alert"].contains(&x["name"].as_str().unwrap());
+            assert_eq!(x["annotations"]["readOnlyHint"], !writes, "{}", x["name"]);
             let d = x["description"].as_str().unwrap();
             assert!(d.len() < 1500, "descriptions stay small: they load into every conversation");
             total += x.to_string().len();
@@ -633,7 +907,7 @@ mod tests {
             }
             walk(&x["inputSchema"], x["name"].as_str().unwrap());
         }
-        assert!(total < 14_000, "tool list is {total} bytes");
+        assert!(total < 22_000, "tool list is {total} bytes");
         assert!(docs::INSTRUCTIONS.len() < 2500);
     }
 
@@ -642,7 +916,7 @@ mod tests {
         let dir = fixture("rpc-core");
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let ctx = api::Ctx::new(dir.clone(), rt.handle().clone());
-        let s = Arc::new(Server { ctx, running: Mutex::new(HashMap::new()), log: None, core_only: true });
+        let s = Server::new(ctx, None, true);
         let r = rpc(&rt, &s, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
         assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 3);
         let r = rpc(&rt, &s, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"aperture_search","arguments":{"query":"AAPL"}}})).unwrap();
@@ -812,6 +1086,193 @@ mod tests {
         assert!(r["result"]["messages"][0]["content"]["text"].as_str().unwrap().starts_with("Compare AAPL, MSFT, NVDA with"));
         let r = rpc(&rt, &s, json!({"jsonrpc":"2.0","id":8,"method":"prompts/get","params":{"name":"compare","arguments":{}}})).unwrap();
         assert_eq!(r["error"]["code"], -32602);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn call(rt: &tokio::runtime::Runtime, s: &Arc<Server>, id: i64, name: &str, args: Value) -> (bool, String) {
+        let r = rpc(rt, s, json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+        (r["result"]["isError"] == true, r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string())
+    }
+
+    fn body(dir: &std::path::Path) -> Value {
+        let c = rusqlite::Connection::open(dir.join(crate::legacy::DB)).unwrap();
+        crate::wsdb::read_body(&c).unwrap()
+    }
+
+    #[test]
+    fn changes_are_refused_until_the_user_allows_them() {
+        let dir = fixture("rpc-access");
+        let (rt, s) = server(&dir);
+        let (err, t) = call(&rt, &s, 1, "aperture_watchlist", json!({"add":["AAPL"]}));
+        assert!(err && t.contains("Not allowed") && t.contains("--mcp-allow research"), "{t}");
+        let (err, t) = call(&rt, &s, 2, "aperture_trade", json!({"symbol":"AAPL","side":"buy","qty":1,"reason":"test"}));
+        assert!(err && t.contains("Not allowed"), "{t}");
+        // Listing alerts is reading, so it always works.
+        let (err, t) = call(&rt, &s, 3, "aperture_alert", json!({}));
+        assert!(!err, "{t}");
+        // Research access doesn't include trades.
+        actions::set_level(&dir, actions::Level::Research).unwrap();
+        let (err, t) = call(&rt, &s, 4, "aperture_trade", json!({"symbol":"AAPL","side":"buy","qty":1,"reason":"test"}));
+        assert!(err && t.contains("place paper trades"), "{t}");
+        assert!(body(&dir)["accounts"]["market"]["trades"].as_array().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn paper_trades_preview_then_place_through_the_ledger() {
+        let dir = fixture("rpc-trade");
+        actions::set_level(&dir, actions::Level::Trade).unwrap();
+        let (rt, s) = server(&dir);
+        let (err, t) = call(&rt, &s, 1, "aperture_trade", json!({"symbol":"aapl","side":"buy","qty":10,"reason":"Momentum test","preview":true}));
+        assert!(!err, "{t}");
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(v["placed"], false);
+        assert_eq!(v["order"]["price"], 12.1);
+        assert_eq!(v["cashAfter"], 99879.0);
+        assert_eq!(v["positionAfter"], 10.0);
+        assert!(body(&dir)["accounts"]["market"]["trades"].as_array().unwrap().is_empty(), "a preview places nothing");
+        let (err, t) = call(&rt, &s, 2, "aperture_trade", json!({"symbol":"AAPL","side":"buy","qty":10,"price":12.0,"fee":1,"reason":"Momentum test"}));
+        assert!(!err, "{t}");
+        let b = body(&dir);
+        let trades = b["accounts"]["market"]["trades"].as_array().unwrap();
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0]["source"], "mcp");
+        assert_eq!(trades[0]["note"], "Momentum test");
+        assert_eq!(trades[0]["price"], 12.0);
+        // The ledger's rules apply: can't sell more than held, can't overspend, needs a reason.
+        let (err, t) = call(&rt, &s, 3, "aperture_trade", json!({"symbol":"AAPL","side":"sell","qty":11,"reason":"x"}));
+        assert!(err && t.contains("Insufficient"), "{t}");
+        let (err, t) = call(&rt, &s, 4, "aperture_trade", json!({"symbol":"AAPL","side":"buy","qty":1000000,"reason":"x"}));
+        assert!(err && t.contains("Insufficient paper cash"), "{t}");
+        let (err, t) = call(&rt, &s, 5, "aperture_trade", json!({"symbol":"AAPL","side":"buy","qty":1}));
+        assert!(err && t.contains("reason is required"), "{t}");
+        let (err, t) = call(&rt, &s, 6, "aperture_trade", json!({"symbol":"AAPL261218C00250000","side":"buy","qty":1,"reason":"x"}));
+        assert!(err && t.contains("price is required for options"), "{t}");
+        // The change was logged for the app to pick up.
+        let c = rusqlite::Connection::open(dir.join(crate::legacy::DB)).unwrap();
+        let (_, paths) = crate::wsdb::others_since(&c, 0, "app").unwrap();
+        assert!(paths.contains(&vec!["accounts".to_string(), "market".to_string()]));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_client_that_can_ask_the_user_confirms_each_trade() {
+        let dir = fixture("rpc-elicit");
+        actions::set_level(&dir, actions::Level::Trade).unwrap();
+        let (rt, s) = server(&dir);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        *s.outbound.lock().unwrap() = Some(tx);
+        rpc(&rt, &s, json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"elicitation":{}},"clientInfo":{"name":"t","version":"1"}}}));
+        for (answer, placed) in [(json!({"action":"decline"}), false), (json!({"action":"accept","content":{"confirm":true}}), true)] {
+            let s2 = s.clone();
+            let pending = rt.spawn(async move { s2.handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aperture_trade","arguments":{"symbol":"AAPL","side":"buy","qty":1,"reason":"r"}}})).await });
+            let ask: Value = serde_json::from_str(&rt.block_on(rx.recv()).unwrap()).unwrap();
+            assert_eq!(ask["method"], "elicitation/create");
+            assert!(ask["params"]["message"].as_str().unwrap().contains("BUY 1 AAPL"));
+            assert!(rpc(&rt, &s, json!({"jsonrpc":"2.0","id":ask["id"],"result":answer})).is_none());
+            let r = rt.block_on(pending).unwrap().unwrap();
+            assert_eq!(r["result"]["isError"] == false, placed, "{r}");
+        }
+        assert_eq!(body(&dir)["accounts"]["market"]["trades"].as_array().unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn watchlist_notes_and_alerts_change_the_workspace() {
+        let dir = fixture("rpc-research");
+        actions::set_level(&dir, actions::Level::Research).unwrap();
+        let (rt, s) = server(&dir);
+        let (err, t) = call(&rt, &s, 1, "aperture_watchlist", json!({"add":["aapl"]}));
+        assert!(!err, "{t}");
+        assert_eq!(body(&dir)["watchlist"], json!(["AAPL"]));
+        let (err, t) = call(&rt, &s, 2, "aperture_watchlist", json!({"remove":["AAPL"]}));
+        assert!(!err, "{t}");
+        assert_eq!(body(&dir)["watchlist"], json!([]));
+        let (err, t) = call(&rt, &s, 3, "aperture_watchlist", json!({"add":["bad ticker!"]}));
+        assert!(err && t.contains("Invalid ticker"), "{t}");
+        let (err, t) = call(&rt, &s, 4, "aperture_note", json!({"symbol":"AAPL","text":"Gross margin fell 2 pts (10-Q, 2026-11-01)."}));
+        assert!(!err, "{t}");
+        let note = body(&dir)["notes"]["market:AAPL"].as_str().unwrap().to_string();
+        assert!(note.starts_with("watch margins\n\n— AI assistant · ") && note.ends_with("Gross margin fell 2 pts (10-Q, 2026-11-01)."), "{note}");
+        let (err, t) = call(&rt, &s, 5, "aperture_alert", json!({"action":"add","symbol":"AAPL","direction":"below","target":10}));
+        assert!(!err, "{t}");
+        let (_, t) = call(&rt, &s, 6, "aperture_alert", json!({"action":"list"}));
+        let v: Value = serde_json::from_str(&t).unwrap();
+        let id = v["alerts"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(v["alerts"][0]["target"], 10.0);
+        let (err, t) = call(&rt, &s, 7, "aperture_alert", json!({"action":"remove","id":id}));
+        assert!(!err, "{t}");
+        let (err, _) = call(&rt, &s, 8, "aperture_alert", json!({"action":"remove","id":"nope"}));
+        assert!(err);
+        assert_eq!(body(&dir)["alerts"], json!([]));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// `n` weekday bars of a gently trending, oscillating price, so rules trade.
+    fn synthetic_bars(n: usize) -> Value {
+        let mut out = Vec::new();
+        let mut day = 0i64;
+        let start = 1_640_995_200i64; // 2022-01-01
+        while out.len() < n {
+            let secs = start + day * 86400;
+            day += 1;
+            let wd = (secs / 86400 + 4) % 7; // 0 = Sunday
+            if wd == 0 || wd == 6 {
+                continue;
+            }
+            let i = out.len() as f64;
+            let close = 100.0 + i * 0.05 + 8.0 * (i / 15.0).sin();
+            let open = close - 0.3 * (i / 7.0).cos();
+            out.push(json!({"date": crate::providers::ymd(secs), "open": open, "high": open.max(close) + 0.5, "low": open.min(close) - 0.5, "close": close, "volume": 1000}));
+        }
+        json!(out)
+    }
+
+    #[test]
+    fn backtests_run_the_quant_lab_engine_and_save_only_when_allowed() {
+        let dir = fixture("rpc-backtest");
+        {
+            let c = rusqlite::Connection::open(dir.join(crate::legacy::DB)).unwrap();
+            for sym in ["TEST", "SPY"] {
+                c.execute("UPDATE workspace SET body=json_set(body,'$.marketAssets.' || ?1,json(?2)) WHERE id=1", rusqlite::params![sym, json!({"symbol": sym, "origin": "twelve", "source": "Twelve Data · daily", "bars": synthetic_bars(700)}).to_string()]).unwrap();
+            }
+        }
+        let (rt, s) = server(&dir);
+        let body_of = |t: &str| -> Value { serde_json::from_str(t.rsplit_once("\n[").unwrap().0).unwrap() };
+        let (err, t) = call(&rt, &s, 1, "aperture_backtest", json!({"symbol":"test","template":"price_sma","params":{"period":20}}));
+        assert!(!err, "{t}");
+        let v = body_of(&t);
+        assert_eq!(v["mode"], "manual");
+        assert_eq!(v["data"]["bars"], 700);
+        assert!(v["result"]["train"]["trades"].as_u64().unwrap() > 0, "{t}");
+        assert!(v["result"]["entry"].as_str().unwrap().contains("SMA(20)"), "{t}");
+        assert!(v["holdout"].as_str().unwrap().starts_with("Not evaluated"));
+        let (err, t) = call(&rt, &s, 2, "aperture_backtest", json!({"symbol":"TEST","sweep":{"template":"sma_cross","ranges":{"fast":{"from":5,"to":15,"step":5},"slow":{"from":30,"to":60,"step":30}}},"top":3}));
+        assert!(!err, "{t}");
+        let v = body_of(&t);
+        assert_eq!(v["counts"]["evaluated"], 6);
+        assert!(v["top"].as_array().unwrap().len() <= 3);
+        let (err, t) = call(&rt, &s, 3, "aperture_backtest", json!({"symbol":"TEST","template":"nope"}));
+        assert!(err && t.contains("Unknown template"), "{t}");
+        // Saving needs Research access; then the experiment opens in Quant Lab.
+        let (err, t) = call(&rt, &s, 4, "aperture_backtest", json!({"symbol":"TEST","save":true}));
+        assert!(err && t.contains("Not allowed"), "{t}");
+        actions::set_level(&dir, actions::Level::Research).unwrap();
+        let (err, t) = call(&rt, &s, 5, "aperture_backtest", json!({"symbol":"TEST","save":true}));
+        assert!(!err, "{t}");
+        let v = body_of(&t);
+        assert!(v["saved"].as_str().unwrap().starts_with("Saved"), "{t}");
+        let c = rusqlite::Connection::open(dir.join(crate::legacy::DB)).unwrap();
+        let exp = crate::lab::get(&c, "experiment", v["experimentId"].as_str().unwrap()).unwrap().unwrap();
+        let exp: Value = serde_json::from_str(&exp).unwrap();
+        assert_eq!(exp["status"], "completed");
+        assert!(crate::lab::get(&c, "snapshot", exp["datasetId"].as_str().unwrap()).unwrap().is_some());
+        // Saving the same data again is fine (the dataset is write-once but identical).
+        let (err, t) = call(&rt, &s, 6, "aperture_backtest", json!({"symbol":"TEST","save":true}));
+        assert!(!err && body_of(&t)["saved"].as_str().unwrap().starts_with("Saved"), "{t}");
+        // Programs can use the engine too.
+        let (err, t) = call(&rt, &s, 7, "aperture_run", json!({"code":"const t = ap.lab.templates(); const r = await ap.lab.backtest({symbol:'TEST', template:'rsi_reversion'}); return [t.length > 5, r.mode]"}));
+        assert!(!err && t.starts_with("[true,\"manual\"]"), "{t}");
         std::fs::remove_dir_all(dir).ok();
     }
 

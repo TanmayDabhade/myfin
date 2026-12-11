@@ -173,6 +173,13 @@ fn requirements(pos: &HashMap<String, Pos>, margin: bool, marks: &Marks) -> (f64
 }
 
 impl Account {
+    /// Cash, and the signed quantity and average cost per unit of `symbol`.
+    pub fn position(&self, symbol: &str) -> (f64, f64, f64) {
+        let (cash, pos) = book(self.initial, &self.trades);
+        let p = pos.get(symbol).cloned().unwrap_or_default();
+        let avg = if p.qty != 0.0 { p.cost / (p.qty.abs() * p.mult.max(1.0)) } else { 0.0 };
+        (cash, p.qty, avg)
+    }
     #[allow(dead_code)] // the desktop command passes marks; tests use this
     pub fn append(&mut self, t: Trade) -> Result<(), String> {
         self.append_with(t, &Marks::default())

@@ -68,7 +68,7 @@ The model loads, joins and filters data inside its program, and only the small r
 
 ### Quick tools
 
-Eight more tools answer common questions in one call with no code. They're for quick questions and for clients whose models don't write programs well (smaller local models, some IDE agents). Each is a built-in program in `recipes.js` that runs through the same sandbox and `ap` API as `aperture_run`, so it has the same limits and safety.
+Nine more tools answer common questions in one call with no code. They're for quick questions and for clients whose models don't write programs well (smaller local models, some IDE agents). Eight are built-in programs in `recipes.js`, and `aperture_backtest` runs Quant Lab's engine (see Backtests). All of them run through the same sandbox and `ap` API as `aperture_run`, so they have the same limits and safety.
 
 | Tool | Returns |
 |---|---|
@@ -80,10 +80,30 @@ Eight more tools answer common questions in one call with no code. They're for q
 | `aperture_portfolio` | The paper account marked to the last close: cost basis, P&L, weights, cash; volatility, Sharpe, beta, 1-day 95% VaR, drawdown, correlation |
 | `aperture_macro` | FRED: rates, 2s10s, CPI, unemployment, VIX, oil and high-yield spreads, with previous and year-ago values |
 | `aperture_search` | Stocks and ETFs worldwide by ticker or name |
+| `aperture_backtest` | A Quant Lab backtest on one stock: a template with parameters, a custom strategy in the Quant Lab DSL, or a parameter sweep. Train and walk-forward validation results against a benchmark, and the score Quant Lab ranks by. `save: true` adds it to Quant Lab (needs Research access) |
 
 `--tools core` (or `APERTURE_MCP_TOOLS=core`) serves only the three core tools, for the smallest tool list.
 
-All tools carry `readOnlyHint` annotations, and their input schemas avoid type arrays so Gemini and OpenAI-style function calling accept them.
+### Backtests
+
+`aperture_backtest`, and `await ap.lab.backtest(spec)` / `ap.lab.templates()` inside `aperture_run`, run the app's own Quant Lab engine (`src/quantlab/dsl.js`, `engine.js`, `research.js`). `quantlab.rs` bundles those ES modules into one sandbox script at build time, so a backtest from Claude and one from the Quant Lab page are the same code, with the same defaults: signals at the close fill at the next open, 1 bp commission and 5 bps slippage, a 60/25/15 train/validation/holdout split with a 5-bar embargo, and four walk-forward folds. The holdout is never evaluated through MCP: it stays untouched so the user can freeze a selection and evaluate it once in Quant Lab. A saved experiment is written in the same shape the page saves (frozen datasets plus the experiment record), so it opens there with its candidates.
+
+### Changes (off by default)
+
+| Tool | Access needed | What it does |
+|---|---|---|
+| `aperture_watchlist` | Research | Adds or removes tickers. A new ticker's daily prices are loaded into the workspace (one download when they aren't stored), so it shows right away |
+| `aperture_note` | Research | Adds dated text to the end of a stock's research journal (DES), signed with the client's name. The user's text is never changed |
+| `aperture_alert` | Research (listing: none) | Lists, adds or removes price alerts |
+| `aperture_trade` | Research and paper trades | A simulated trade in the paper account: shares, or an option by OCC symbol. `preview: true` shows cost, cash and position after it without placing it |
+
+The user picks the level under Settings → Connect AI → Changes AI apps can make (Read only, Research, Research and paper trades), or with `aperture --mcp-allow off|research|trade`. It's stored in `mcp-access.json` in the data folder, which the server only reads, so no tool can raise its own access. One level applies to local and remote clients.
+
+- **Paper trades only.** Orders go through the same ledger checks as the app's own (`ledger.rs`): no selling shares that aren't held, enough paper cash, covered or cash-secured short options, no flipping a position in one order. A reason is required and saved as the trade's rationale; the Trade journal marks MCP trades "AI". Nothing reaches a broker.
+- **Confirmation.** On stdio, when the client supports MCP elicitation (it says so in `initialize`), each trade is shown to the user for confirmation before it's placed; a decline is reported back to the model. Clients without elicitation, and remote connectors, rely on their own approval prompts: every change tool is annotated `readOnlyHint: false`.
+- **No lost updates.** The app keeps the workspace in memory, so a separate process writing the database would be overwritten by the app's next save. Every save, the app's and the server's, goes through `wsdb.rs`: one `BEGIN IMMEDIATE` transaction that rereads the body if another process changed it, applies the change, and records the touched paths in `workspace_log`. The app checks the log every 1.5 s and sends other processes' changes to its open windows, which redraw them as they do for changes from another window.
+
+Reading tools carry `readOnlyHint: true` and the change tools (and `aperture_backtest`, which can save) `readOnlyHint: false`, and their input schemas avoid type arrays so Gemini and OpenAI-style function calling accept them.
 
 ### Prompts
 
@@ -109,7 +129,7 @@ The `api` doc topic is the reference.
 - **No host access from scripts.** QuickJS runs without `std` or `os` modules, timers or `fetch`. The only way out is the `ap` bridge.
 - **Limits on every call.** Each run gets its own runtime with a 512 MB memory cap, a stack cap and a deadline (default 120 s, at most 600 s). A client's `notifications/cancelled` stops it. Results are capped (default 24,000 characters) with a note telling the model to return less.
 - **Shared budgets.** Downloads go through `src-tauri/src/fetch.rs`, the same code the desktop app uses, so the cache and the free-plan request log in `aperture.sqlite` are shared between the app and the server.
-- **No orders, no settings changes, no keys.** Nothing places orders or changes settings. Keys are read from `credentials.json` and never returned; `ap.status()` reports only which providers are configured.
+- **No real orders, no settings changes, no keys.** Nothing reaches a broker or changes settings. Workspace changes happen only through the change tools, at the level the user chose (see above); `aperture_run` and `aperture_sql` stay read-only. Keys are read from `credentials.json` and never returned; `ap.status()` reports only which providers are configured.
 - **No synthetic data.** `workspace.assets`, the app's demo prices, are never served as market data.
 - **Untrusted web content.** News and web pages are marked as untrusted third-party text. Programs can read private data, so outbound web access is narrowed to stop it being sent out after a prompt injection: news queries are at most 80 characters of plain words, and `ap.readPage` opens only URLs that `ap.news` returned.
 - **Logging.** One line per call goes to `mcp.log` in the data folder (started over past 1 MB).
@@ -130,5 +150,9 @@ The `api` doc topic is the reference.
 | `clients.rs` | Setup for each MCP client (Settings and `--mcp-config`) |
 | `remote.rs` | Remote access: Streamable HTTP, sign-in pages, OAuth metadata, the Cloudflare quick tunnel, `--mcp-remote` |
 | `oauth.rs` | The authorization server: registration, access codes, PKCE, tokens |
+| `actions.rs` | Change tools: access levels, paper trades, watchlist, notes, alerts |
+| `quantlab.rs`, `backtest.js` | Quant Lab's engine bundled for the sandbox, and the backtest driver |
 
-Tests run with `cargo test --no-default-features --lib mcp`.
+`src-tauri/src/wsdb.rs` holds the shared, transactional workspace store used by both the app and the server.
+
+Tests run with `cargo test --no-default-features --lib mcp wsdb`.

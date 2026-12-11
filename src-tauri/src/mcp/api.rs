@@ -118,8 +118,19 @@ impl Session {
     }
 
     /// The workspace JSON, or one part of it by a dotted path.
-    fn workspace(&mut self, path: &str) -> Result<Value, String> {
+    pub(crate) fn workspace(&mut self, path: &str) -> Result<Value, String> {
         let jp = json_path(path)?;
+        self.workspace_json(jp)
+    }
+
+    /// One part of the workspace by its keys, which may contain dots
+    /// (`["marketAssets", "BRK.B"]`).
+    pub(crate) fn workspace_at(&mut self, keys: &[&str]) -> Result<Value, String> {
+        let jp: String = keys.iter().map(|k| format!(".\"{}\"", k.replace('\\', "\\\\").replace('"', "\\\""))).collect();
+        self.workspace_json(format!("${jp}"))
+    }
+
+    fn workspace_json(&mut self, jp: String) -> Result<Value, String> {
         let raw: Option<String> = self
             .db()?
             .query_row("SELECT json_extract(body, ?1) FROM workspace WHERE id=1", [jp], |r| {
@@ -288,11 +299,11 @@ impl Session {
 
     /// Daily bars, oldest first: the app's loaded prices, then the download
     /// cache, then (when allowed) a download from Twelve Data or Alpha Vantage.
-    fn bars(&mut self, symbol: &str, allow_fetch: bool) -> Result<Value, String> {
+    pub(crate) fn bars(&mut self, symbol: &str, allow_fetch: bool) -> Result<Value, String> {
         if symbol.is_empty() {
             return Err("symbol is required".into());
         }
-        let asset = self.workspace(&format!("marketAssets.{symbol}"))?;
+        let asset = self.workspace_at(&["marketAssets", symbol])?;
         if asset.get("origin").and_then(Value::as_str) != Some("sample") {
             if let Some(b) = asset.get("bars").and_then(Value::as_array).filter(|b| !b.is_empty()) {
                 return Ok(json!({ "symbol": symbol, "source": asset.get("source").cloned().unwrap_or(json!("workspace")), "from": "workspace", "bars": b }));

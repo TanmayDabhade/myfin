@@ -21,6 +21,7 @@ mod fetch;
 mod web;
 mod windows;
 mod workspace;
+mod wsdb;
 use providers::Credentials;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -64,7 +65,7 @@ struct Backend {
     backfill_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The saved workspace, kept in memory so each window's small changes
     /// don't re-read the whole thing.
-    ws: Mutex<Option<Value>>,
+    ws: Mutex<Option<wsdb::Copy>>,
     windows: Mutex<windows::Registry>,
 }
 #[derive(Default, Clone, serde::Serialize)]
@@ -278,60 +279,77 @@ fn lab_list(b: tauri::State<Backend>, kind: String, parent: Option<String>) -> R
     let db = b.db.lock().map_err(|_| "Database unavailable")?;
     lab::list(&db, &kind, parent.as_deref())
 }
-const WORKSPACE_LIMIT: usize = 20_000_000;
-fn read_workspace(db: &Connection) -> Result<Value, String> {
-    let raw: String = db
-        .query_row("SELECT body FROM workspace WHERE id=1", [], |r| r.get(0))
-        .optional()
-        .map_err(|e| e.to_string())?
-        .unwrap_or("null".into());
-    serde_json::from_str(&raw).map_err(|e| e.to_string())
-}
 /// Runs `f` on the workspace and saves the result; on an error, or a
-/// workspace over the size limit, nothing is saved.
-fn change_workspace<T>(b: &Backend, f: impl FnOnce(&mut Value) -> Result<T, String>) -> Result<T, String> {
+/// workspace over the size limit, nothing is saved. `f` returns its result
+/// and the paths it changed. Saves go through wsdb, so a change another
+/// process (the MCP server) made meanwhile is read first, never overwritten.
+fn change_workspace<T>(b: &Backend, f: impl FnOnce(&mut Value) -> Result<(T, Vec<workspace::Path>), String>) -> Result<T, String> {
     let mut ws = b.ws.lock().map_err(|_| "Workspace unavailable")?;
     let db = b.db.lock().map_err(|_| "Database unavailable")?;
-    let mut body = match ws.take() {
-        Some(v) => v,
-        None => read_workspace(&db)?,
-    };
-    let before = body.clone();
-    let out = f(&mut body).and_then(|out| {
-        let text = body.to_string();
-        if text.len() > WORKSPACE_LIMIT {
-            return Err("Workspace exceeds 20 MB".to_string());
-        }
-        db.execute("INSERT INTO workspace(id,body) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET body=excluded.body", [text]).map_err(|e| e.to_string())?;
-        Ok(out)
-    });
-    *ws = Some(if out.is_ok() { body } else { before });
-    out
+    // On an error the cached copy is gone and is read again next time.
+    let (out, copy) = wsdb::change(&db, "app", ws.take(), f)?;
+    *ws = Some(copy);
+    Ok(out)
 }
 /// Tells the other windows which parts of the workspace changed; they read
 /// the new values with `workspace_read`.
 fn announce(app: &tauri::AppHandle, from: &str, paths: &[workspace::Path]) {
     let _ = app.emit("workspace-changed", json!({"from": from, "paths": paths}));
 }
+/// Other processes' changes (an AI app through the MCP server) since
+/// `cursor`, which moves past them: reloads the app's copy if it's older and
+/// returns the paths to announce. The first call only sets the cursor.
+fn workspace_news(b: &Backend, cursor: &mut Option<i64>) -> Option<Vec<workspace::Path>> {
+    let mut ws = b.ws.lock().ok()?;
+    let db = b.db.lock().ok()?;
+    let Some(from) = *cursor else {
+        *cursor = Some(wsdb::head(&db).ok()?);
+        return None;
+    };
+    let (newest, paths) = wsdb::others_since(&db, from, "app").ok()?;
+    *cursor = Some(newest);
+    if paths.is_empty() {
+        return None;
+    }
+    // The app's own save may already have read them in (wsdb::change rereads
+    // a stale copy); otherwise reload so windows read the new values.
+    if ws.as_ref().is_some_and(|c| c.seq < newest) {
+        *ws = Some(wsdb::load(&db).ok()?);
+    }
+    Some(paths)
+}
+/// Every 1.5 s, tells every window what other processes changed; they read
+/// the new values with `workspace_read`, as for another window's change.
+async fn watch_workspace(app: tauri::AppHandle) {
+    let mut cursor = None;
+    workspace_news(&app.state::<Backend>(), &mut cursor);
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let news = workspace_news(&app.state::<Backend>(), &mut cursor);
+        if let Some(paths) = news {
+            announce(&app, "mcp", &paths);
+        }
+    }
+}
 #[tauri::command]
 fn load_state(b: tauri::State<Backend>) -> Result<Value, String> {
     let mut ws = b.ws.lock().map_err(|_| "Workspace unavailable")?;
     if ws.is_none() {
-        *ws = Some(read_workspace(&*b.db.lock().map_err(|_| "Database unavailable")?)?);
+        *ws = Some(wsdb::load(&b.db.lock().map_err(|_| "Database unavailable")?)?);
     }
-    Ok(ws.clone().unwrap_or(Value::Null))
+    Ok(ws.as_ref().map(|c| c.body.clone()).unwrap_or(Value::Null))
 }
 /// Saves one window's changes (see `workspace.rs` for the operations).
 #[tauri::command]
 fn workspace_patch(app: tauri::AppHandle, window: tauri::Window, b: tauri::State<Backend>, ops: Vec<Value>) -> Result<(), String> {
-    let paths = change_workspace(&b, |body| workspace::apply(body, &ops))?;
+    let paths = change_workspace(&b, |body| workspace::apply(body, &ops).map(|p| (p.clone(), p)))?;
     announce(&app, window.label(), &paths);
     Ok(())
 }
 #[tauri::command]
 fn workspace_read(b: tauri::State<Backend>, paths: Vec<workspace::Path>) -> Result<Value, String> {
     let ws = b.ws.lock().map_err(|_| "Workspace unavailable")?;
-    Ok(workspace::read(ws.as_ref().unwrap_or(&Value::Null), &paths))
+    Ok(workspace::read(ws.as_ref().map(|c| &c.body).unwrap_or(&Value::Null), &paths))
 }
 // ---- Windows ------------------------------------------------------------------
 /// A window asks who it is, whether it runs the background work, and what it
@@ -420,7 +438,7 @@ fn paper_trade(
         let marks: ledger::Marks = marks.and_then(|m| serde_json::from_value(m).ok()).unwrap_or_default();
         account.append_with(order, &marks)?;
         state["accounts"][&mode] = serde_json::to_value(account).map_err(|e| e.to_string())?;
-        Ok(state.clone())
+        Ok((state.clone(), vec![vec!["accounts".into(), mode.clone()]]))
     })?;
     announce(&app, window.label(), &[vec!["accounts".into(), mode]]);
     Ok(state)
@@ -1544,6 +1562,15 @@ fn remote_view(b: &Backend) -> Result<Value, String> {
         "installHint": aperture::mcp::remote::install_hint(),
     }))
 }
+/// What AI apps connected through MCP may change: off, research or trade.
+#[tauri::command]
+fn mcp_access(b: tauri::State<Backend>, level: Option<String>) -> Result<Value, String> {
+    use aperture::mcp::actions;
+    if let Some(l) = level {
+        actions::set_level(&b.data_dir, actions::Level::parse(&l).ok_or("Invalid level")?)?;
+    }
+    Ok(json!({ "level": actions::level(&b.data_dir).name() }))
+}
 #[tauri::command]
 fn mcp_remote_status(b: tauri::State<Backend>) -> Result<Value, String> {
     remote_view(&b)
@@ -1616,6 +1643,9 @@ fn main() {
     if args.iter().any(|a| a == "--mcp-remote") {
         std::process::exit(aperture::mcp::remote::cli(&args));
     }
+    if args.iter().any(|a| a == "--mcp-allow") {
+        std::process::exit(aperture::mcp::actions::cli(&args));
+    }
     if args.iter().any(|a| a == "--mcp-config") {
         std::process::exit(aperture::mcp::clients::cli(&args));
     }
@@ -1639,7 +1669,7 @@ fn main() {
                     _ => {}
                 }
             }
-            std::fs::create_dir_all(&path)?;let db=Connection::open(path.join(legacy::DB))?;db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY,body TEXT NOT NULL);CREATE TABLE IF NOT EXISTS cache(id TEXT PRIMARY KEY,body TEXT NOT NULL,stamp INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS requests(provider TEXT NOT NULL,stamp INTEGER NOT NULL);DELETE FROM cache WHERE id LIKE 'portwatch:%';")?;db.execute_batch(lab::SCHEMA)?;app.manage(Backend{db:Mutex::new(db),gates:Default::default(),env_keys:Credentials::from_env(),saved_keys:Mutex::new(Credentials::load(&path.join("credentials.json"))),key_path:path.join("credentials.json"),ais:Default::default(),quotes:Default::default(),http:reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?,bulk:reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(20)).read_timeout(std::time::Duration::from_secs(60)).timeout(std::time::Duration::from_secs(1800)).redirect(reqwest::redirect::Policy::none()).build()?,refdb:std::sync::Arc::new(Mutex::new(open_reference(&path.join("reference.sqlite"))?)),ref_path:path.join("reference.sqlite"),jobs:Default::default(),quant:Default::default(),quant_gate:Default::default(),bundled_python:app.path().resource_dir().ok().and_then(|d| quant::bundled(&d)),analyst:Default::default(),data_dir:path.clone(),chains:Default::default(),backfill_stop:Default::default(),remote:Default::default(),ws:Default::default(),windows:Default::default()});app.state::<Backend>().windows.lock().map_err(|_| "Windows unavailable")?.opened(windows::MAIN);options::open(&path.join("options.sqlite")).map_err(|e|e.to_string())?;tauri::async_runtime::spawn(recorder_loop(path.clone()));let host=app.state::<Backend>().analyst.clone();tauri::async_runtime::spawn(analyst_host::idle_watch(host));Ok(())}).invoke_handler(tauri::generate_handler![lab_put,lab_get,lab_list,quant_status,quant_choose,quant_forget,quant_analyze,quant_analyze_batch,quant_cached,load_state,workspace_patch,workspace_read,window_hello,window_open,key_status,set_keys,clear_key,fetch_data,fetch_sec,paper_trade,export_file,ais_start,ais_stop,ais_snapshot,quotes_start,quotes_stop,quotes_snapshot,quotes_tape,market_status,market_refresh,market_snapshot,holdings_status,holdings_update,holders,holder_portfolio,holders_find,universe_status,universe_refresh,universe_search,universe_browse,universe_facets,universe_get,analyst_status,analyst_install,analyst_remove,analyst_chat,analyst_cancel,analyst_news,analyst_read,analyst_configure,analyst_pick_model,analyst_set_key,analyst_sign_out,analyst_sign_in,analyst_models,options_chain,options_history,backfill_status,backfill_start,backfill_pause,options_purge,agent_status,agent_install,agent_remove,mcp_info,mcp_remote_status,mcp_remote_start,mcp_remote_stop,mcp_remote_signout,mcp_remote_new_code]).on_window_event(|window,event|{if let tauri::WindowEvent::Destroyed=event{window_closed(window.app_handle(),window.label());}}).build(tauri::generate_context!()).expect("Could not launch Market Lens").run(|app,event|{
+            std::fs::create_dir_all(&path)?;let db=Connection::open(path.join(legacy::DB))?;db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY,body TEXT NOT NULL);CREATE TABLE IF NOT EXISTS cache(id TEXT PRIMARY KEY,body TEXT NOT NULL,stamp INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS requests(provider TEXT NOT NULL,stamp INTEGER NOT NULL);DELETE FROM cache WHERE id LIKE 'portwatch:%';")?;db.execute_batch(lab::SCHEMA)?;db.execute_batch(wsdb::SCHEMA)?;app.manage(Backend{db:Mutex::new(db),gates:Default::default(),env_keys:Credentials::from_env(),saved_keys:Mutex::new(Credentials::load(&path.join("credentials.json"))),key_path:path.join("credentials.json"),ais:Default::default(),quotes:Default::default(),http:reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?,bulk:reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(20)).read_timeout(std::time::Duration::from_secs(60)).timeout(std::time::Duration::from_secs(1800)).redirect(reqwest::redirect::Policy::none()).build()?,refdb:std::sync::Arc::new(Mutex::new(open_reference(&path.join("reference.sqlite"))?)),ref_path:path.join("reference.sqlite"),jobs:Default::default(),quant:Default::default(),quant_gate:Default::default(),bundled_python:app.path().resource_dir().ok().and_then(|d| quant::bundled(&d)),analyst:Default::default(),data_dir:path.clone(),chains:Default::default(),backfill_stop:Default::default(),remote:Default::default(),ws:Default::default(),windows:Default::default()});app.state::<Backend>().windows.lock().map_err(|_| "Windows unavailable")?.opened(windows::MAIN);options::open(&path.join("options.sqlite")).map_err(|e|e.to_string())?;tauri::async_runtime::spawn(recorder_loop(path.clone()));tauri::async_runtime::spawn(watch_workspace(app.handle().clone()));let host=app.state::<Backend>().analyst.clone();tauri::async_runtime::spawn(analyst_host::idle_watch(host));Ok(())}).invoke_handler(tauri::generate_handler![lab_put,lab_get,lab_list,quant_status,quant_choose,quant_forget,quant_analyze,quant_analyze_batch,quant_cached,load_state,workspace_patch,workspace_read,window_hello,window_open,key_status,set_keys,clear_key,fetch_data,fetch_sec,paper_trade,export_file,ais_start,ais_stop,ais_snapshot,quotes_start,quotes_stop,quotes_snapshot,quotes_tape,market_status,market_refresh,market_snapshot,holdings_status,holdings_update,holders,holder_portfolio,holders_find,universe_status,universe_refresh,universe_search,universe_browse,universe_facets,universe_get,analyst_status,analyst_install,analyst_remove,analyst_chat,analyst_cancel,analyst_news,analyst_read,analyst_configure,analyst_pick_model,analyst_set_key,analyst_sign_out,analyst_sign_in,analyst_models,options_chain,options_history,backfill_status,backfill_start,backfill_pause,options_purge,agent_status,agent_install,agent_remove,mcp_info,mcp_access,mcp_remote_status,mcp_remote_start,mcp_remote_stop,mcp_remote_signout,mcp_remote_new_code]).on_window_event(|window,event|{if let tauri::WindowEvent::Destroyed=event{window_closed(window.app_handle(),window.label());}}).build(tauri::generate_context!()).expect("Could not launch Market Lens").run(|app,event|{
         // Never leave the AI engine running (and holding memory) after quitting.
         if let tauri::RunEvent::Exit=event{if let Ok(mut r)=app.state::<Backend>().remote.lock(){r.take();}let host=app.state::<Backend>().analyst.clone();tauri::async_runtime::block_on(analyst_host::stop(&host));}
     });

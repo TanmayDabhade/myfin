@@ -154,6 +154,7 @@ export const agentRemove = () => call("agent_remove");
 // How to connect Claude (or another MCP client) to `aperture --mcp`.
 export const mcpInfo = () => call("mcp_info");
 // Remote access for claude.ai and ChatGPT connectors (HTTPS + sign-in).
+export const mcpAccess = (level) => call("mcp_access", { level: level || null });
 export const mcpRemoteStatus = () => call("mcp_remote_status");
 export const mcpRemoteStart = (publicUrl) => call("mcp_remote_start", { publicUrl: publicUrl || null });
 export const mcpRemoteStop = () => call("mcp_remote_stop");

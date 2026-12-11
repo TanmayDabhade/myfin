@@ -19,3 +19,4 @@ pub mod web;
 pub mod mcp;
 pub mod windows;
 pub mod workspace;
+pub mod wsdb;

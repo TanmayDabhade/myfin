@@ -231,6 +231,15 @@
     lab: Object.freeze({
       list: (kind, parent) => call("lab", { kind, parent }),
       get: (kind, id) => call("lab", { kind, id }),
+      // Quant Lab's engine, loaded with the program when it mentions these (backtest.js).
+      backtest: async (spec) => {
+        if (!globalThis.__bt) throw Error("ap.lab.backtest: the Quant Lab engine isn't loaded");
+        return (await globalThis.__bt.run({ ...(spec || {}), save: false })).summary;
+      },
+      templates: () => {
+        if (!globalThis.__bt) throw Error("ap.lab.templates: the Quant Lab engine isn't loaded");
+        return globalThis.__bt.templates();
+      },
     }),
     quant: (symbols) => call("quant", { symbols: symbols ? [].concat(symbols) : [] }),
     news: (query) => call("news", { query }),

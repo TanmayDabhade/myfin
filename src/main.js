@@ -63,7 +63,7 @@ import { multiLine, signedBars, coneChart, SERIES_COLORS } from "./volcharts.js"
 import { bsm, sviFit } from "./options/math.js";
 import { syntheticChain, strikeRows, nearMoney, smile, termPoints, strikeStep, DAY_MS, gammaExposure, GEX_CONVENTIONS, impliedMove, earningsMoves } from "./options/chain.js";
 import { TEMPLATES, buildTemplate, curves, extremes, positionGreeks, scenarioGrid, netPremium, lastExpiry, bookScenario, hedgeSim } from "./options/strategy.js";
-import { optionsChain, optionsHistory, backfillStatus, backfillStart, backfillPause, optionsPurge, agentStatus, agentInstall, agentRemove, mcpInfo, mcpRemoteStatus, mcpRemoteStart, mcpRemoteStop, mcpRemoteSignout, mcpRemoteNewCode } from "./bridge.js";
+import { optionsChain, optionsHistory, backfillStatus, backfillStart, backfillPause, optionsPurge, agentStatus, agentInstall, agentRemove, mcpInfo, mcpAccess, mcpRemoteStatus, mcpRemoteStart, mcpRemoteStop, mcpRemoteSignout, mcpRemoteNewCode } from "./bridge.js";
 import { labInit, labPage, labAction, labPaint, labOpen } from "./quantlab/ui.js";
 import {
   load,
@@ -2920,7 +2920,7 @@ function tradeTable() {
       .reverse()
       .map(
         (t) =>
-          `<tr><td>${esc(t.date.slice(0, 10))}</td><td>${esc(t.symbol)}</td><td class="${t.side === "buy" ? "up" : "down"}">${t.side.toUpperCase()}</td><td>${fmt(t.qty, 4)}</td><td>${money(t.price)}</td><td>${money(t.fee)}</td><td>${esc(t.note)}</td></tr>`,
+          `<tr><td>${esc(t.date.slice(0, 10))}</td><td>${esc(t.symbol)}</td><td class="${t.side === "buy" ? "up" : "down"}">${t.side.toUpperCase()}</td><td>${fmt(t.qty, 4)}</td><td>${money(t.price)}</td><td>${money(t.fee)}</td><td>${t.source === "mcp" ? '<span class="tag" title="Placed by an AI app through Connect AI (MCP)">AI</span> ' : ""}${esc(t.note)}</td></tr>`,
       ),
   );
 }
@@ -3617,6 +3617,7 @@ let optStatus = null, // backfill_status
   agentInfo = null, // agent_status
   mcpConfig = null, // mcp_info
   remoteInfo = null, // mcp_remote_status
+  mcpLevel = null, // mcp_access: off | research | trade
   remotePoll = null;
 const greekFmt = { delta: (v) => fmt(v, 2), gamma: (v) => fmt(v, 4), theta: (v) => fmt(v / 365, 3), vega: (v) => fmt(v / 100, 3) };
 const ivPct = (v) => (v == null ? "—" : (v * 100).toFixed(1) + "%");
@@ -3867,6 +3868,7 @@ async function loadOptStatus() {
     optStatus = { error: message(e) };
   }
   mcpConfig = await mcpInfo().catch(() => null);
+  mcpLevel = (await mcpAccess().catch(() => null))?.level || null;
   remoteInfo = await mcpRemoteStatus().catch(() => null);
   if (page === "Settings") {
     const el = document.getElementById("opt-panel");
@@ -3894,7 +3896,7 @@ function remotePanel() {
   const r = remoteInfo;
   const st = r?.status || {};
   const head = `<div class="panel-head"><h2>Remote access <small>claude.ai · ChatGPT · Claude mobile</small></h2>${st.running ? button("Turn off", "remote-stop") : button("Turn on", "remote-start", "primary")}</div>`;
-  const intro = `<p>Web and mobile apps can't start a program on this computer, so they need an internet address. Turning this on runs the same read-only server over HTTPS through a free Cloudflare tunnel. Each app has to sign in with an access code you create here before it can read anything, and you can sign everything out at any time. Your data goes to the AI app you connect, as with any connector. Off by default; it stops when Aperture quits.</p>`;
+  const intro = `<p>Web and mobile apps can't start a program on this computer, so they need an internet address. Turning this on runs the same server over HTTPS (read only unless you allow changes under Connect AI) through a free Cloudflare tunnel. Each app has to sign in with an access code you create here before it can read anything, and you can sign everything out at any time. Your data goes to the AI app you connect, as with any connector. Off by default; it stops when Aperture quits.</p>`;
   if (!r) return `<section class="panel" id="remote-panel">${head}${intro}<p>Checking…</p></section>`;
   const tunnelLine = {
     off: "",
@@ -3933,7 +3935,16 @@ function mcpPanel() {
     : clients.length
       ? `${clients.map(snippet).join("")}<p class="muted">From a terminal, <code>${esc(c.command)} --mcp-config</code> prints all of these (or <code>--mcp-config codex</code> for one).</p>`
       : `<p class="muted">Run <code>${esc(c.command)}</code> with the argument <code>--mcp</code> (stdio).</p>`;
-  return `<section class="panel" id="mcp-panel"><div class="panel-head"><h2>Connect AI (MCP)</h2></div><p>Let Claude, Codex, Cursor, VS Code, Gemini CLI or any other MCP client research with your Aperture data: loaded prices, 13F holdings, SEC filings, option-volatility history, gs-quant results and Quant Lab runs. The AI writes a short program (or uses a quick tool like stock brief, compare or portfolio review), Aperture runs it on this computer, and only the answer goes back, so large tables cost almost nothing. It reads data only: it can't trade, change your workspace or see your keys. Downloads it asks for use your keys inside the same free-plan limits as the app.</p>${body}</section>`;
+  const levels = [
+    ["off", "Read only", "It can read your data, nothing else."],
+    ["research", "Research", "It can also edit your watchlist, add dated notes to a stock's research journal (your own text is never changed) and set price alerts."],
+    ["trade", "Research and paper trades", "It can also place simulated trades in your paper account when you ask it to. Apps that can ask you first (Claude Code, for example) show each order for you to confirm."],
+  ];
+  const lv = levels.find((l) => l[0] === mcpLevel) || levels[0];
+  const access = mcpLevel
+    ? `<div class="mcp-snippet"><div class="panel-head"><h3>Changes AI apps can make</h3></div><div class="segmented">${levels.map(([k, label]) => button(label, "mcp-access", k === lv[0] ? "active" : "", `data-value="${k}"`)).join("")}</div><small class="muted">${esc(lv[2])} Applies to every connected app, local and remote. Your keys and settings are never reachable.</small></div>`
+    : "";
+  return `<section class="panel" id="mcp-panel"><div class="panel-head"><h2>Connect AI (MCP)</h2></div><p>Let Claude, Codex, Cursor, VS Code, Gemini CLI or any other MCP client research with your Aperture data: loaded prices, 13F holdings, SEC filings, option-volatility history, gs-quant results and Quant Lab runs. The AI writes a short program (or uses a quick tool like stock brief, compare or portfolio review), Aperture runs it on this computer, and only the answer goes back, so large tables cost almost nothing. It reads data only unless you allow more below, and it can never see your keys. Downloads it asks for use your keys inside the same free-plan limits as the app.</p>${access}${body}</section>`;
 }
 function optionDataPanel() {
   if (!native) return "";
@@ -5201,6 +5212,13 @@ async function action(act, value) {
       optStatus = await backfillStatus();
       render();
       break;
+    case "mcp-access": {
+      mcpLevel = (await mcpAccess(value)).level;
+      const m = document.getElementById("mcp-panel");
+      if (m) m.outerHTML = mcpPanel();
+      notify(mcpLevel === "off" ? "AI apps can only read your data." : mcpLevel === "trade" ? "AI apps can edit research and place paper trades." : "AI apps can edit your watchlist, notes and alerts.");
+      break;
+    }
     case "remote-start":
       remoteInfo = await mcpRemoteStart($("#remote-url")?.value.trim() || "");
       refreshRemotePanel();
